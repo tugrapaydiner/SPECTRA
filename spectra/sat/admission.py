@@ -12,7 +12,9 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 import gzip
 import hashlib
+import io
 import json
+import lzma
 from pathlib import Path
 import sys
 from typing import BinaryIO, Iterable
@@ -88,13 +90,72 @@ def _positive_int(value: int, name: str) -> int:
     return value
 
 
+class _XZReader(io.RawIOBase):
+    """Decode concatenated XZ streams and consume their four-byte-aligned padding."""
+
+    def __init__(self, source):
+        self.source = source
+        self.decoder = None
+        self.finished = False
+
+    def readable(self):
+        return True
+
+    def _after_stream(self):
+        data = self.decoder.unused_data
+        padding = 0
+        while True:
+            if not data:
+                data = self.source.read(65536)
+            remainder = data.lstrip(b"\x00")
+            padding += len(data) - len(remainder)
+            if remainder or not data:
+                break
+            data = b""
+        if padding % 4:
+            raise lzma.LZMAError("misaligned XZ stream padding")
+        return remainder
+
+    def readinto(self, buffer):
+        while buffer and not self.finished:
+            if self.decoder is None or self.decoder.eof:
+                data = self.source.read(65536) if self.decoder is None else self._after_stream()
+                if not data and self.decoder is not None:
+                    self.finished = True
+                    break
+                magic = b"\xfd7zXZ\x00"
+                if len(data) < len(magic):
+                    data += self.source.read(len(magic) - len(data))
+                if not data.startswith(magic):
+                    if magic.startswith(data):
+                        raise EOFError("incomplete XZ stream header")
+                    raise lzma.LZMAError("invalid XZ stream header")
+                self.decoder = lzma.LZMADecompressor(format=lzma.FORMAT_XZ)
+            elif self.decoder.needs_input:
+                data = self.source.read(65536)
+                if not data:
+                    raise EOFError("incomplete XZ stream")
+            else:
+                data = b""
+            decoded = self.decoder.decompress(data, max_length=len(buffer))
+            if decoded:
+                buffer[:len(decoded)] = decoded
+                return len(decoded)
+        return 0
+
+
 @contextmanager
 def _open_dimacs(path: Path, max_source_bytes: int, max_dimacs_bytes: int):
     with path.open("rb") as stream:
-        if path.suffix.lower() == ".gz":
+        suffix = path.suffix.lower()
+        if suffix in (".gz", ".xz"):
             source = _BoundedReader(stream, max_source_bytes, "source file exceeds max_source_bytes")
-            with gzip.GzipFile(fileobj=source, mode="rb") as decoded:
-                yield _BoundedReader(decoded, max_dimacs_bytes), "gzip", source
+            if suffix == ".gz":
+                decoder, compression = gzip.GzipFile(fileobj=source, mode="rb"), "gzip"
+            else:
+                decoder, compression = io.BufferedReader(_XZReader(source)), "xz"
+            with decoder as decoded:
+                yield _BoundedReader(decoded, max_dimacs_bytes), compression, source
         else:
             error = ("source file exceeds max_source_bytes" if max_source_bytes <= max_dimacs_bytes
                      else "DIMACS input exceeds max_dimacs_bytes")

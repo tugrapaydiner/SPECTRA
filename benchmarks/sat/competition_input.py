@@ -1,24 +1,17 @@
 """Admit and load official SAT Competition CNF files without bypassing receipts.
 
-GBD distributes competition formulas as XZ-compressed DIMACS. The original
-admission command predates that distribution path and accepts plain or gzip input.
-This module preserves the compressed source identity, decompresses into a bounded
-temporary file, invokes the existing strict admission parser, and independently
-replays the admitted DIMACS into an immutable clause bank.
+Admission records the source and decoded identities for plain, gzip and XZ
+inputs. Replay reads the source again to build an immutable clause bank.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
-import gzip
+from dataclasses import dataclass
 import hashlib
-import lzma
 from pathlib import Path
-import tempfile
-from typing import BinaryIO
 
 from spectra.sat.binary_core import Clause
 from spectra.sat.admission import (
-    _BoundedReader,
+    _open_dimacs,
     CNFAdmission,
     DEFAULT_MAX_DIMACS_BYTES,
     DEFAULT_MAX_SOURCE_BYTES,
@@ -57,34 +50,8 @@ def _source_identity(path: Path, limit: int) -> tuple[int, str]:
     return total, digest.hexdigest()
 
 
-def _copy_xz(source: Path, destination: Path, limit: int) -> None:
-    written = 0
-    # Cleanup owns only a file this call created. In particular, an exclusive
-    # open failure must not unlink an existing destination (or the source).
-    output = destination.open("xb")
-    try:
-        with output, lzma.open(source, "rb") as input_stream:
-            while chunk := input_stream.read(_READ_CHUNK):
-                written += len(chunk)
-                if written > limit:
-                    raise MemoryError("DIMACS input exceeds max_dimacs_bytes")
-                output.write(chunk)
-    except BaseException:
-        destination.unlink(missing_ok=True)
-        raise
-
-
-def _open_for_replay(path: Path, compression: str) -> BinaryIO:
-    if compression == "gzip":
-        return gzip.open(path, "rb")
-    if compression == "xz":
-        return lzma.open(path, "rb")
-    if compression == "none":
-        return path.open("rb")
-    raise ValueError("unsupported admitted compression")
-
-
-def _replay_clauses(path: Path, receipt: CNFAdmission) -> tuple[Clause, ...]:
+def _replay_clauses(path: Path, receipt: CNFAdmission,
+                    max_source_bytes: int = DEFAULT_MAX_SOURCE_BYTES) -> tuple[Clause, ...]:
     clauses: list[Clause] = []
     current: list[int] = []
     header_seen = False
@@ -92,9 +59,9 @@ def _replay_clauses(path: Path, receipt: CNFAdmission) -> tuple[Clause, ...]:
     semantic = hashlib.sha256()
     line_number = 0
 
-    stream = _open_for_replay(path, receipt.compression)
-    reader = _BoundedReader(stream, receipt.dimacs_bytes)
-    try:
+    with _open_dimacs(path, max_source_bytes, receipt.dimacs_bytes) as (reader, compression, _):
+        if compression != receipt.compression:
+            raise ValueError("replay compression differs from admission receipt")
         while raw_line := reader.readline():
             line_number += 1
             try:
@@ -164,8 +131,6 @@ def _replay_clauses(path: Path, receipt: CNFAdmission) -> tuple[Clause, ...]:
                     semantic.update(b" ")
                 semantic.update(b"0\n")
                 current = []
-    finally:
-        stream.close()
 
     if reader.count != receipt.dimacs_bytes or reader.hash.hexdigest() != receipt.dimacs_sha256:
         raise ValueError("replay decoded identity differs from admission receipt")
@@ -203,37 +168,13 @@ def admit_and_load_cnf(
     if not source.is_file():
         raise ValueError("CNF source must be a regular file")
 
-    if source.suffix.lower() != ".xz":
-        receipt = admit_cnf(
-            source,
-            max_source_bytes=max_source_bytes,
-            max_dimacs_bytes=max_dimacs_bytes,
-            max_variable_bitmap_bytes=max_variable_bitmap_bytes,
-        )
-        clauses = _replay_clauses(source, receipt)
-        if _source_identity(source, max_source_bytes) != (receipt.source_bytes, receipt.source_sha256):
-            raise ValueError("source identity changed during admission or replay")
-        return AdmittedCNF(receipt, clauses)
-
-    source_bytes, source_sha256 = _source_identity(source, max_source_bytes)
-    with tempfile.TemporaryDirectory(prefix="spectra-general-cnf-") as temporary:
-        plain = Path(temporary) / "admitted.cnf"
-        _copy_xz(source, plain, max_dimacs_bytes)
-        plain_receipt = admit_cnf(
-            plain,
-            max_source_bytes=max_dimacs_bytes,
-            max_dimacs_bytes=max_dimacs_bytes,
-            max_variable_bitmap_bytes=max_variable_bitmap_bytes,
-        )
-        receipt = replace(
-            plain_receipt,
-            source_name=source.name,
-            compression="xz",
-            source_bytes=source_bytes,
-            source_sha256=source_sha256,
-        )
-        replay_receipt = replace(receipt, compression="none")
-        clauses = _replay_clauses(plain, replay_receipt)
+    receipt = admit_cnf(
+        source,
+        max_source_bytes=max_source_bytes,
+        max_dimacs_bytes=max_dimacs_bytes,
+        max_variable_bitmap_bytes=max_variable_bitmap_bytes,
+    )
+    clauses = _replay_clauses(source, receipt, max_source_bytes)
     if _source_identity(source, max_source_bytes) != (receipt.source_bytes, receipt.source_sha256):
         raise ValueError("source identity changed during admission or replay")
     return AdmittedCNF(receipt, clauses)

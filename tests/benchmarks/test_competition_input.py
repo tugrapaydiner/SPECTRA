@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
 import gzip
+import hashlib
 import lzma
+import tempfile
 
 import pytest
 
@@ -31,6 +34,24 @@ def test_plain_gzip_and_xz_replay_the_same_admitted_formula(tmp_path):
     assert len({row.receipt.source_sha256 for row in rows}) == 3
 
 
+@pytest.mark.parametrize("padding", [0, 4, 65540])
+def test_xz_admission_and_replay_without_temporary_storage(tmp_path, monkeypatch, padding):
+    from spectra.sat.admission import admit_cnf
+
+    source = tmp_path / "input.cnf.xz"
+    content = TEXT.encode("ascii")
+    compressed = lzma.compress(content[:5]) + bytes(padding) + lzma.compress(content[5:]) + bytes(padding)
+    source.write_bytes(compressed)
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "unavailable"))
+    loaded = admit_and_load_cnf(source)
+    receipt = admit_cnf(source, max_source_bytes=len(compressed), max_dimacs_bytes=len(content))
+    assert loaded.receipt == receipt
+    assert receipt.source_sha256 == hashlib.sha256(compressed).hexdigest()
+    assert receipt.dimacs_sha256 == hashlib.sha256(content).hexdigest()
+    with pytest.raises(MemoryError, match="source"):
+        admit_cnf(source, max_source_bytes=len(compressed) - 1)
+
+
 def test_xz_limits_and_malformed_data_fail_closed(tmp_path):
     xz = tmp_path / "sample.cnf.xz"
     with lzma.open(xz, "wb", format=lzma.FORMAT_XZ) as stream:
@@ -45,46 +66,15 @@ def test_xz_limits_and_malformed_data_fail_closed(tmp_path):
     with pytest.raises(lzma.LZMAError):
         admit_and_load_cnf(broken)
 
+    truncated = xz.read_bytes()[:-8]
+    xz.write_bytes(truncated)
+    with pytest.raises(EOFError):
+        admit_and_load_cnf(xz)
+    assert xz.read_bytes() == truncated
 
-@pytest.mark.parametrize("destination_is_source", [False, True])
-def test_xz_staging_preserves_files_when_exclusive_creation_fails(
-    tmp_path, destination_is_source,
-):
-    from benchmarks.sat.competition_input import _copy_xz
-
-    source = tmp_path / "input.cnf.xz"
-    source.write_bytes(lzma.compress(TEXT.encode("ascii")))
-    destination = source if destination_is_source else tmp_path / "existing.cnf"
-    if destination != source:
-        destination.write_bytes(b"previously retained evidence\n")
-    original_source = source.read_bytes()
-    original_destination = destination.read_bytes()
-
-    with pytest.raises(FileExistsError):
-        _copy_xz(source, destination, 1024)
-
-    assert source.read_bytes() == original_source
-    assert destination.read_bytes() == original_destination
-
-
-@pytest.mark.parametrize("failure", ["truncated", "limit", "missing-source"])
-def test_xz_staging_removes_its_new_output_on_failure(tmp_path, failure):
-    from benchmarks.sat.competition_input import _copy_xz
-
-    source = tmp_path / "input.cnf.xz"
-    compressed = lzma.compress(TEXT.encode("ascii"))
-    if failure != "missing-source":
-        source.write_bytes(compressed[:-8] if failure == "truncated" else compressed)
-    destination = tmp_path / "new.cnf"
-    error = {"truncated": EOFError, "limit": MemoryError,
-             "missing-source": FileNotFoundError}[failure]
-
-    with pytest.raises(error):
-        _copy_xz(source, destination, 4 if failure == "limit" else 1024)
-
-    assert not destination.exists()
-    if source.exists():
-        assert source.read_bytes() == (compressed[:-8] if failure == "truncated" else compressed)
+    xz.write_bytes(lzma.compress(TEXT.encode("ascii")) + b"\x00")
+    with pytest.raises(lzma.LZMAError, match="padding"):
+        admit_and_load_cnf(xz)
 
 
 @pytest.mark.parametrize("compression", ["none", "gzip", "xz"])
@@ -97,24 +87,23 @@ def test_replay_rejects_changed_decoded_bytes_even_when_semantics_match(
     content = TEXT.encode("ascii")
     suffix = {"none": ".cnf", "gzip": ".cnf.gz", "xz": ".cnf.xz"}[compression]
     source = tmp_path / ("source" + suffix)
-    source.write_bytes({"none": lambda data: data,
-                        "gzip": lambda data: gzip.compress(data, mtime=0),
-                        "xz": lzma.compress}[compression](content))
+    compress = {"none": lambda data: data, "gzip": lambda data: gzip.compress(data, mtime=0),
+                "xz": lzma.compress}[compression]
+    source.write_bytes(compress(content))
     changed = {"same-size-comment": content.replace(b"identity", b"IDENTITY"),
                "shorter-whitespace": content[:-1],
                "growth": content + b" " * (1 << 20)}[change]
-    open_replay = competition_input._open_for_replay
+    open_replay = competition_input._open_dimacs
     opened = []
 
-    def mutate_before_replay(path, replay_compression):
-        # XZ replay uses the private decoded file; plain/gzip use the source.
-        path.write_bytes(gzip.compress(changed, mtime=0)
-                         if replay_compression == "gzip" else changed)
-        stream = open_replay(path, replay_compression)
-        opened.append(stream)
-        return stream
+    @contextmanager
+    def mutate_before_replay(path, source_limit, decoded_limit):
+        path.write_bytes(compress(changed))
+        with open_replay(path, source_limit, decoded_limit) as readers:
+            opened.append(readers[0]._stream)
+            yield readers
 
-    monkeypatch.setattr(competition_input, "_open_for_replay", mutate_before_replay)
+    monkeypatch.setattr(competition_input, "_open_dimacs", mutate_before_replay)
     expected_error = MemoryError if change == "growth" else ValueError
     with pytest.raises(expected_error, match="DIMACS|decoded identity"):
         admit_and_load_cnf(source)
@@ -141,9 +130,9 @@ def test_replay_rejects_changed_compressed_source_with_identical_decoded_bytes(
     source.write_bytes(original)
     replay = competition_input._replay_clauses
 
-    def mutate_source_before_replay(path, receipt):
+    def mutate_source_before_replay(path, receipt, source_limit):
         source.write_bytes(changed)
-        return replay(path, receipt)
+        return replay(path, receipt, source_limit)
 
     monkeypatch.setattr(competition_input, "_replay_clauses", mutate_source_before_replay)
     with pytest.raises(ValueError, match="source identity changed"):
@@ -166,7 +155,6 @@ def test_loader_rejects_header_digit_separators(tmp_path, counts, compression):
 @pytest.mark.parametrize("counts", ["1_0 1", "10 0_1"])
 def test_replay_checks_header_tokens_even_with_matching_identity(tmp_path, counts):
     from dataclasses import replace
-    import hashlib
     from benchmarks.sat import competition_input
 
     source = tmp_path / "counts.cnf"
