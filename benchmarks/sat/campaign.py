@@ -575,6 +575,7 @@ def native_worker(args: argparse.Namespace) -> int:
     for name in ("max_conflicts", "max_learned_literals"):
         _uint64(getattr(args, name), name)
     domain_budget = _uint64(getattr(args, "max_domain_work", 0), "max_domain_work")
+    repair_budget = _uint64(getattr(args, "max_repair_work", 0), "max_repair_work")
     binary_library = getattr(args, "binary_library", None)
     lrat = getattr(args, "lrat", False)
     if binary_library is not None or lrat:
@@ -589,19 +590,25 @@ def native_worker(args: argparse.Namespace) -> int:
         structural_started = time.perf_counter()
         strategy, structural_status = _structural_lrat(admitted, args.proof, limits)
         structural_seconds = time.perf_counter() - structural_started
-    domain_model, domain_stats = None, {}
-    if structural_status is None and domain_budget:
-        domain_started = time.perf_counter()
-        domain_model, work = runtime._find_domain_model(admitted.nvars, admitted.clauses, domain_budget)
-        domain_stats = {"domain_work": work, "max_domain_work": domain_budget,
-                        "domain_seconds": time.perf_counter() - domain_started}
-        if domain_model is not None:
-            strategy, structural_status = "finite-domain", 10
-            domain_stats["strategy"] = strategy
+    candidate, search_stats = None, {}
+    model_seconds = 0.0
+    for label, name, budget in (("domain", "finite-domain", domain_budget),
+                                ("repair", "weighted-repair", repair_budget)):
+        if structural_status is not None or not budget:
+            continue
+        search = runtime._find_domain_model if label == "domain" else runtime._find_repair_model
+        search_started = time.perf_counter()
+        candidate, work = search(admitted.nvars, admitted.clauses, budget)
+        elapsed = time.perf_counter() - search_started
+        model_seconds += elapsed
+        search_stats.update({f"{label}_work": work, f"max_{label}_work": budget, f"{label}_seconds": elapsed})
+        if candidate is not None:
+            strategy, structural_status = name, 10
+            search_stats["strategy"] = strategy
     if structural_status is not None:
-        status, model, proof = structural_status, domain_model if domain_model is not None else (), None
+        status, model, proof = structural_status, candidate if candidate is not None else (), None
         stats = NativeStats(0, 0, 0, 0, 0, 0, 0, 0)
-        native_elapsed = domain_stats.get("domain_seconds", 0.0)
+        native_elapsed = model_seconds
         metadata = {"backend_called": False, "proof_generation_included_in_solve": False}
         if status == 0:
             metadata["proof_budget_reason"] = "LRAT certificate limit"
@@ -647,7 +654,7 @@ def native_worker(args: argparse.Namespace) -> int:
                            "proof_generation_included_in_solve": True,
                            "proof_generation_separately_measurable": False,
                            "independent_checking_included": False,
-                           **metadata, **domain_stats})
+                           **metadata, **search_stats})
     return status if status in (10, 20) else 0
 
 
@@ -1136,6 +1143,8 @@ def main(argv: list[str] | None = None) -> int:
     native.add_argument("--max-learned-literals", type=int, default=100_000_000)
     native.add_argument("--max-domain-work", type=int, default=0,
                         help="work budget for finite-domain model search before CDCL (default: disabled)")
+    native.add_argument("--max-repair-work", type=int, default=0,
+                        help="work budget for weighted model repair on short clauses (default: disabled)")
     native.add_argument("--binary-library", type=Path,
                         help="opt into native binary preprocessing with original-CNF RUP composition")
     native.add_argument("--lrat", action="store_true",

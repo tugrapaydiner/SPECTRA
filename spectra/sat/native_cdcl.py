@@ -621,13 +621,16 @@ class NativeCDCLRuntime:
         ]
         self._library.spectra_g_native_solve.restype = ctypes.c_int
         self._domain_model = getattr(self._library, "spectra_g_native_domain_model", None)
-        if self._domain_model is not None:
-            self._domain_model.argtypes = [
+        self._repair_model = getattr(self._library, "spectra_g_native_repair_model", None)
+        for search in (self._domain_model, self._repair_model):
+            if search is None:
+                continue
+            search.argtypes = [
                 ctypes.c_uint32, ctypes.POINTER(ctypes.c_int32), ctypes.c_size_t,
                 ctypes.POINTER(ctypes.c_uint64), ctypes.c_size_t, ctypes.c_uint64,
                 ctypes.POINTER(ctypes.c_uint8), ctypes.c_size_t, ctypes.POINTER(ctypes.c_uint64),
             ]
-            self._domain_model.restype = ctypes.c_int
+            search.restype = ctypes.c_int
         self._verify_drup = getattr(self._library, "spectra_g_native_verify_drup", None)
         if self._verify_drup is not None:
             self._verify_drup.argtypes = [
@@ -648,22 +651,32 @@ class NativeCDCLRuntime:
         max_work = _uint64(max_work, "max_domain_work")
         if not max_work or nvars > 4096 or len(clauses) > 20_000 or sum(map(len, clauses)) > 200_000:
             return None, 0
-        if self._domain_model is None:
-            raise RuntimeError("native library lacks finite-domain search")
+        return self._checked_model_search(self._domain_model, "finite-domain", nvars, clauses, max_work)
+
+    def _find_repair_model(self, nvars: int, clauses: tuple[Clause, ...], max_work: int):
+        """Try weighted local search on admitted clauses of at most three literals."""
+        max_work = _uint64(max_work, "max_repair_work")
+        if not max_work or nvars > 20_000 or len(clauses) > 32_768 or any(len(row) > 3 for row in clauses):
+            return None, 0
+        return self._checked_model_search(self._repair_model, "weighted-repair", nvars, clauses, max_work)
+
+    def _checked_model_search(self, search, name, nvars, clauses, max_work):
+        if search is None:
+            raise RuntimeError(f"native library lacks {name} search")
         _, literals, offsets = _pack_canonical(clauses)
         values = (ctypes.c_uint8 * nvars)()
         work = ctypes.c_uint64()
-        code = self._domain_model(nvars, literals, len(literals), offsets, len(clauses),
-                                  max_work, values, nvars, ctypes.byref(work))
+        code = search(nvars, literals, len(literals), offsets, len(clauses), max_work,
+                      values, nvars, ctypes.byref(work))
         if code not in (0, 10) or work.value > max_work:
-            message = self._library.spectra_g_native_error() or b"invalid native domain result"
+            message = self._library.spectra_g_native_error() or b"invalid native search result"
             raise RuntimeError(message.decode("utf-8", "replace"))
         if code == 0:
             return None, work.value
         model = tuple(map(bool, values))
         if (any(value > 1 for value in values)
                 or not all(any(model[abs(lit) - 1] == (lit > 0) for lit in row) for row in clauses)):
-            raise RuntimeError("native domain model fails original CNF")
+            raise RuntimeError(f"native {name} model fails original CNF")
         return model, work.value
 
     def _verify_drup_proof(

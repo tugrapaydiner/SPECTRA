@@ -1032,6 +1032,21 @@ def test_domain_model_handles_all_64_group_values(runtime):
     assert 0 < work <= 10_000
 
 
+def test_weighted_repair_checks_each_original_assignment(runtime):
+    from itertools import product
+
+    assignments = list(product((False, True), repeat=3))
+    blocked = [tuple(-i if bit else i for i, bit in enumerate(bits, 1)) for bits in assignments]
+    for keep in range(len(blocked) + 1):
+        rows = ((4, -4), (2, 2, -2), *(row for i, row in enumerate(blocked) if i != keep))
+        model, work = runtime._find_repair_model(6, rows, 4_000)
+        assert model == (assignments[keep] + (False,) * 3 if keep < len(blocked) else None)
+        assert 0 < work <= 4_000
+    assert runtime._find_repair_model(6, ((1, 2, 3, 4),), 4_000) == (None, 0)
+    with pytest.raises(RuntimeError, match="literal outside declared range"):
+        runtime._find_repair_model(1, ((-2147483648,),), 4_000)
+
+
 @pytest.mark.skipif(os.name != "posix", reason="GCC/Clang sanitizer contract")
 @pytest.mark.parametrize("sanitizer", ("undefined", "address,undefined"))
 def test_native_sanitizer_builds_execute_checked_unsat(tmp_path, sanitizer):
@@ -1050,6 +1065,7 @@ from spectra.sat.native_cdcl import (
 )
 from tests.sat.test_native_cdcl import (
     test_domain_model_handles_all_64_group_values,
+    test_weighted_repair_checks_each_original_assignment,
     test_native_drup_follows_connected_implication_chains,
     test_native_drup_rejects_invalid_addition_after_watch_table_growth,
     test_direct_native_sparse_variables_preserve_original_evidence,
@@ -1061,6 +1077,7 @@ from tests.sat.test_native_cdcl import (
 from tests.sat.test_native_binary_core import _check_raw_native_limits
 runtime = NativeCDCLRuntime(sys.argv[1])
 test_domain_model_handles_all_64_group_values(runtime)
+test_weighted_repair_checks_each_original_assignment(runtime)
 clauses = tuple(tuple(v if b else -v for v, b in enumerate(bits, 1)) for bits in product((False, True), repeat=5))
 for solve, verify in ((solve_general_native, verify_native_result),
                       (solve_cnf_native, verify_direct_native_result)):

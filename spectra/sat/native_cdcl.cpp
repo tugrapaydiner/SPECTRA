@@ -11,6 +11,7 @@
 #include <memory>
 #include <new>
 #include <numeric>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <tuple>
@@ -1430,6 +1431,236 @@ SPECTRA_EXPORT int spectra_g_native_domain_model(
     return -1;
   } catch (...) {
     last_error = "unknown native domain search exception";
+    return -1;
+  }
+}
+
+namespace {
+
+struct RepairFactor {
+  std::array<int, 3> vars{};
+  int width = 0, negative = 0, mask = 0, weight = 1;
+  bool not_all_equal = false;
+
+  bool violated(int state) const { return state == 0 || (not_all_equal && state == 7); }
+};
+
+class ShortClauseRepair {
+  using Key = std::array<int, 3>;
+  const std::uint64_t limit;
+  std::uint64_t random_state = UINT64_C(0x4324b19fab38cc27);
+  std::vector<RepairFactor> factors;
+  std::vector<std::vector<int>> occurrences;
+  std::vector<int> index, gain, position, violated;
+  std::vector<std::uint8_t> bits, best_bits;
+  std::vector<std::uint64_t> last_move;
+  std::size_t literal_slots = 0;
+
+  bool spend(std::uint64_t amount) {
+    if (amount > limit - work) return false;
+    work += amount;
+    return true;
+  }
+
+  std::uint32_t random_word() {
+    random_state ^= random_state >> 12;
+    random_state ^= random_state << 25;
+    random_state ^= random_state >> 27;
+    return static_cast<std::uint32_t>((random_state * UINT64_C(2685821657736338717)) >> 32);
+  }
+
+  int below(int count) {
+    return static_cast<int>((std::uint64_t(random_word()) * count) >> 32);
+  }
+
+  bool prepare(int nvars, const std::int32_t *literals, const std::uint64_t *offsets, std::size_t clauses) {
+    std::vector<Key> ordered;
+    std::set<Key> unique;
+    index.assign(nvars + 1, 0);
+    for (std::size_t i = 0; i < clauses; ++i) {
+      const auto count = offsets[i + 1] - offsets[i];
+      if (!count || count > 3) return false;
+      Key key{};
+      int width = 0;
+      bool tautology = false;
+      for (auto j = offsets[i]; j < offsets[i + 1]; ++j) {
+        const int lit = literals[j];
+        if (!lit || lit < -nvars || lit > nvars) throw std::invalid_argument("repair literal outside declared range");
+        if (std::find(key.begin(), key.begin() + width, -lit) != key.begin() + width) tautology = true;
+        if (std::find(key.begin(), key.begin() + width, lit) == key.begin() + width) key[width++] = lit;
+      }
+      if (tautology) continue;
+      for (int j = 1; j < width; ++j)
+        for (int k = j; k > 0 && std::abs(key[k]) < std::abs(key[k - 1]); --k) std::swap(key[k], key[k - 1]);
+      if (unique.insert(key).second) {
+        ordered.push_back(key);
+        for (int j = 0; j < width; ++j) index[std::abs(key[j])] = 1;
+      }
+    }
+    int active = 0;
+    for (int &slot : index) if (slot) slot = ++active;
+    occurrences.resize(active + 1);
+    for (const auto &key : ordered) {
+      // A triple and its complement require at least one true and one false literal.
+      const bool paired = key[2] && unique.count(Key{-key[0], -key[1], -key[2]});
+      if (paired && key[0] < 0) continue;
+      RepairFactor factor;
+      factor.not_all_equal = paired;
+      for (int k = 0; k < 3 && key[k]; ++k) {
+        const int v = index[std::abs(key[k])];
+        factor.vars[k] = v;
+        factor.negative |= (key[k] < 0) << k;
+        ++factor.width;
+        occurrences[v].push_back(4 * static_cast<int>(factors.size()) + k);
+        ++literal_slots;
+      }
+      factors.push_back(factor);
+    }
+    bits.resize(active + 1);
+    gain.resize(active + 1);
+    last_move.resize(active + 1);
+    position.resize(factors.size());
+    violated.reserve(factors.size());
+    return true;
+  }
+
+  void adjust(const RepairFactor &f, int mask, int weight) {
+    if (f.violated(mask)) {
+      for (int k = 0; k < f.width; ++k) gain[f.vars[k]] += weight;
+      return;
+    }
+    constexpr int sole_bit[] = {-1, 0, 1, -1, 2, -1, -1, -1};
+    int critical = sole_bit[mask];
+    if (critical < 0 && f.not_all_equal) critical = sole_bit[mask ^ 7];
+    if (critical >= 0) gain[f.vars[critical]] -= weight;
+  }
+
+  void add_violated(int id) {
+    position[id] = static_cast<int>(violated.size());
+    violated.push_back(id);
+  }
+
+  void remove_violated(int id) {
+    const int slot = position[id], other = violated.back();
+    violated[slot] = other;
+    position[other] = slot;
+    violated.pop_back();
+  }
+
+  bool reset(bool near_best) {
+    if (!spend(literal_slots + bits.size())) return false;
+    violated.clear();
+    std::fill(gain.begin(), gain.end(), 0);
+    for (std::size_t v = 1; v < bits.size(); ++v)
+      bits[v] = near_best ? best_bits[v] ^ (below(32) == 0) : random_word() >> 31;
+    for (int id = 0; id < static_cast<int>(factors.size()); ++id) {
+      auto &f = factors[id];
+      f.mask = f.negative;
+      f.weight = 1;
+      for (int k = 0; k < f.width; ++k) f.mask ^= bits[f.vars[k]] << k;
+      adjust(f, f.mask, 1);
+      if (f.violated(f.mask)) add_violated(id);
+    }
+    return true;
+  }
+
+  int choose(const RepairFactor &f) {
+    const int start = below(f.width);
+    int v = f.vars[start];
+    if ((random_word() & 15) == 0) return v;
+    for (int j = 1; j < f.width; ++j) {
+      const int other = f.vars[(start + j) % f.width];
+      if (gain[other] > gain[v] || (gain[other] == gain[v] && last_move[other] < last_move[v])) v = other;
+    }
+    return v;
+  }
+
+  bool penalize(bool decay) {
+    if (!spend(3 * violated.size())) return false;
+    for (int id : violated) {
+      auto &f = factors[id];
+      if (f.weight < 64) { ++f.weight; adjust(f, f.mask, 1); }
+    }
+    if (decay) {
+      if (!spend(literal_slots)) return false;
+      for (auto &f : factors) {
+        const int old = f.weight;
+        f.weight = 1 + (old - 1) * 3 / 4;
+        if (old != f.weight) adjust(f, f.mask, f.weight - old);
+      }
+    }
+    return true;
+  }
+
+ public:
+  std::uint64_t work = 0;
+  explicit ShortClauseRepair(std::uint64_t budget) : limit(budget) {}
+
+  bool find(int nvars, const std::int32_t *literals, std::size_t literal_count,
+            const std::uint64_t *offsets, std::size_t clause_count, std::uint8_t *model) {
+    if (!spend(nvars + literal_count + clause_count) || !prepare(nvars, literals, offsets, clause_count)
+        || !reset(false)) return false;
+    const std::uint64_t patience = std::max<std::uint64_t>(131072, 192 * (bits.size() - 1));
+    std::uint64_t flips = 0, last_improvement = 0, restarts = 0, penalties = 0;
+    std::size_t best = factors.size() + 1;
+    while (!violated.empty()) {
+      if (violated.size() < best) {
+        if (!spend(bits.size())) return false;
+        best = violated.size();
+        best_bits = bits;
+        last_improvement = flips;
+      }
+      if (flips - last_improvement >= patience) {
+        if (!reset(++restarts % 4 != 0)) return false;
+        last_improvement = flips;
+        continue;
+      }
+      const auto &focus = factors[violated[below(static_cast<int>(violated.size()))]];
+      int v = choose(focus);
+      if (gain[v] <= 0 && (random_word() & 3) == 0) {
+        if (!penalize(++penalties % 8192 == 0)) return false;
+        v = choose(focus);
+      }
+      if (!spend(occurrences[v].size())) return false;
+      bits[v] ^= 1;
+      last_move[v] = ++flips;
+      for (int occurrence : occurrences[v]) {
+        const int id = occurrence / 4;
+        auto &f = factors[id];
+        const int old = f.mask;
+        f.mask ^= 1 << (occurrence % 4);
+        adjust(f, old, -f.weight);
+        adjust(f, f.mask, f.weight);
+        if (f.violated(old)) remove_violated(id);
+        else if (f.violated(f.mask)) add_violated(id);
+      }
+    }
+    for (int v = 1; v <= nvars; ++v) model[v - 1] = bits[index[v]];
+    return true;
+  }
+};
+
+}  // namespace
+
+SPECTRA_EXPORT int spectra_g_native_repair_model(
+    std::uint32_t nvars, const std::int32_t *literals, std::size_t literal_count,
+    const std::uint64_t *offsets, std::size_t clause_count, std::uint64_t budget,
+    std::uint8_t *model, std::size_t model_size, std::uint64_t *work) {
+  last_error.clear();
+  try {
+    if (!work || (nvars && !model) || model_size != nvars) throw std::invalid_argument("invalid repair output buffer");
+    *work = 0;
+    if (!budget || nvars > 20000 || clause_count > 32768 || literal_count > 98304) return 0;
+    check_offsets(literals, literal_count, offsets, clause_count, "repair");
+    ShortClauseRepair search(budget);
+    const bool found = search.find(static_cast<int>(nvars), literals, literal_count, offsets, clause_count, model);
+    *work = search.work;
+    return found ? 10 : 0;
+  } catch (const std::exception &error) {
+    last_error = error.what();
+    return -1;
+  } catch (...) {
+    last_error = "unknown native repair search exception";
     return -1;
   }
 }

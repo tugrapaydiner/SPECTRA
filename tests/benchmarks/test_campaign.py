@@ -884,6 +884,26 @@ def test_native_worker_checks_finite_domain_models(tmp_path, preprocessed_native
     assert not proof.exists()
 
 
+@pytest.mark.parametrize("work,expected", [(100_000, "weighted-repair"), (1, "native")])
+def test_native_worker_repairs_short_clauses(tmp_path, preprocessed_native_libraries, capsys, work, expected):
+    from benchmarks.sat.campaign import main
+    from spectra.sat.drat import write_dimacs
+
+    rows = [(9,), (4,), (2, -4, 6), (-2, 4, -6), (-9, 2), (4,), (6, 4, -2)]
+    cnf = write_dimacs(tmp_path / "input.cnf", 12, rows)
+    proof, stats = tmp_path / "proof", tmp_path / "stats"
+    assert main(["native", "--lrat", "--library", str(preprocessed_native_libraries[0]),
+                 "--cnf", str(cnf), "--proof", str(proof), "--stats", str(stats),
+                 "--max-repair-work", str(work)]) == 10
+    witness = tmp_path / "answer"
+    witness.write_text(capsys.readouterr().out)
+    check_model(cnf, witness, tmp_path / "complete.model")
+    assert json.loads(capsys.readouterr().out)["checked_clauses"] == len(rows)
+    receipt = json.loads(stats.read_text())
+    assert receipt["strategy"] == expected and 0 <= receipt["repair_work"] <= work
+    assert not proof.exists()
+
+
 def test_finite_domain_search_preserves_original_assignments(preprocessed_native_libraries):
     from itertools import product
     from spectra.sat.native_cdcl import NativeCDCLRuntime
@@ -935,6 +955,7 @@ def test_native_lrat_replays_search_and_structural_answers(tmp_path, preprocesse
          ["--binary-library", str(binary)], "native"),
         ("coupled", dimacs(coupled), ["--max-conflicts", "0"], "coupled-parity"),
         ("domain-fallback", "p cnf 1 2\n1 0\n-1 0\n", ["--max-domain-work", "1000"], "native"),
+        ("repair-fallback", "p cnf 1 2\n1 0\n-1 0\n", ["--max-repair-work", "1000"], "native"),
         ("separate-systems", dimacs(extra + shifted, 10), ["--max-conflicts", "0"], "coupled-parity"),
         ("crossing-grid", dimacs(grid, 24),
          ["--max-conflicts", "0", "--max-proof-bytes", str(2 << 10)], "coupled-parity"),
