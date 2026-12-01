@@ -4,11 +4,13 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <iterator>
 #include <limits>
 #include <map>
 #include <memory>
 #include <new>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 #include <tuple>
@@ -1019,19 +1021,20 @@ SPECTRA_EXPORT int spectra_g_native_solve(
 
 namespace {
 
-void check_rup_offsets(const std::int32_t *literals, std::size_t literal_count,
-                       const std::uint64_t *offsets, std::size_t clause_count) {
+void check_offsets(const std::int32_t *literals, std::size_t literal_count,
+                   const std::uint64_t *offsets, std::size_t clause_count,
+                   const std::string &kind) {
   if (!offsets || (literal_count && !literals)) {
-    throw std::invalid_argument("null RUP input buffer");
+    throw std::invalid_argument("null " + kind + " input buffer");
   }
   if (clause_count >= std::numeric_limits<std::size_t>::max() / sizeof(*offsets) ||
       literal_count > std::numeric_limits<std::size_t>::max() / sizeof(*literals) ||
       offsets[0] != 0 || offsets[clause_count] != literal_count) {
-    throw std::invalid_argument("RUP offsets differ from literal buffer");
+    throw std::invalid_argument(kind + " offsets differ from literal buffer");
   }
   for (std::size_t index = 0; index < clause_count; ++index) {
     if (offsets[index] > offsets[index + 1] || offsets[index + 1] > literal_count) {
-      throw std::invalid_argument("RUP offsets are not monotonic");
+      throw std::invalid_argument(kind + " offsets are not monotonic");
     }
   }
 }
@@ -1169,9 +1172,8 @@ SPECTRA_EXPORT int spectra_g_native_verify_drup(
   last_error.clear();
   try {
     if (nvars > max_native_variables) throw std::invalid_argument("too many RUP variables");
-    check_rup_offsets(original_literals, original_literal_count,
-                      original_offsets, original_clause_count);
-    check_rup_offsets(proof_literals, proof_literal_count, proof_offsets, proof_clause_count);
+    check_offsets(original_literals, original_literal_count, original_offsets, original_clause_count, "RUP");
+    check_offsets(proof_literals, proof_literal_count, proof_offsets, proof_clause_count, "RUP");
     if (!proof_clause_count) return 0;
     RUPReplay database(nvars);
     for (std::size_t index = 0; index < original_clause_count; ++index) {
@@ -1191,6 +1193,243 @@ SPECTRA_EXPORT int spectra_g_native_verify_drup(
     return -1;
   } catch (...) {
     last_error = "unknown native RUP exception";
+    return -1;
+  }
+}
+
+namespace {
+
+using Domain = std::uint64_t;  // One bit per assignment to a group of at most six variables.
+
+int domain_size(Domain values) {
+  return static_cast<int>(std::bitset<64>(values).count());
+}
+
+int first_value(Domain values) {
+  return domain_size((values & -values) - 1);
+}
+
+struct DomainEdge {
+  int left, right;
+  std::array<Domain, 64> forward{}, reverse{};
+  unsigned weight = 1;
+};
+
+class DomainSearch {
+  const std::uint64_t limit;
+  bool exhausted = false;
+  std::vector<Domain> domains;
+  std::vector<DomainEdge> edges;
+  std::vector<std::vector<int>> incident;
+
+  bool spend(std::uint64_t amount) {
+    if (amount > limit - work) {
+      exhausted = true;
+      return false;
+    }
+    work += amount;
+    return true;
+  }
+
+  bool propagate(std::vector<Domain> &live, int changed) {
+    std::deque<int> queue;
+    std::vector<bool> queued(live.size());
+    auto enqueue = [&](int id) {
+      if (!queued[id]) {
+        queued[id] = true;
+        queue.push_back(id);
+      }
+    };
+    if (changed >= 0) enqueue(changed);
+    else for (int id = 0; id < static_cast<int>(live.size()); ++id) {
+      if (!live[id]) return false;
+      enqueue(id);
+    }
+    while (!queue.empty()) {
+      const int src = queue.front();
+      queue.pop_front();
+      queued[src] = false;
+      for (int index : incident[src]) {
+        auto &edge = edges[index];
+        const bool forward = src == edge.left;
+        const int dest = forward ? edge.right : edge.left;
+        const auto &support = forward ? edge.reverse : edge.forward;
+        const Domain before = live[dest];
+        if (!spend(domain_size(before))) return false;
+        for (Domain choices = before; choices; choices &= choices - 1) {
+          if (!(support[first_value(choices)] & live[src])) live[dest] &= ~(choices & -choices);
+        }
+        if (!live[dest]) {
+          if (edge.weight < (1u << 20)) ++edge.weight;
+          return false;
+        }
+        if (live[dest] != before) enqueue(dest);
+      }
+    }
+    return true;
+  }
+
+  bool search(std::vector<Domain> &live, int changed) {
+    if (!spend(1) || !propagate(live, changed)) return false;
+    int branch = -1, best_size = 0;
+    std::uint64_t best_weight = 1;
+    for (int id = 0; id < static_cast<int>(live.size()); ++id) {
+      const int size = domain_size(live[id]);
+      if (size <= 1) continue;
+      if (!spend(1 + incident[id].size())) return false;
+      std::uint64_t weight = 0;
+      for (int index : incident[id]) {
+        const auto &edge = edges[index];
+        if (domain_size(live[id == edge.left ? edge.right : edge.left]) > 1) weight += edge.weight;
+      }
+      weight = std::max<std::uint64_t>(weight, 1);
+      if (branch < 0 || size * best_weight < best_size * weight ||
+          (size * best_weight == best_size * weight && size < best_size)) {
+        branch = id;
+        best_size = size;
+        best_weight = weight;
+      }
+    }
+    if (branch < 0) return true;
+    std::vector<std::pair<int, int>> order;
+    for (Domain choices = live[branch]; choices; choices &= choices - 1) {
+      if (!spend(1 + incident[branch].size())) return false;
+      const int value = first_value(choices);
+      int support = 0;
+      for (int index : incident[branch]) {
+        const auto &edge = edges[index];
+        const bool forward = branch == edge.left;
+        support += domain_size((forward ? edge.forward[value] : edge.reverse[value]) &
+                               live[forward ? edge.right : edge.left]);
+      }
+      order.emplace_back(-support, value);
+    }
+    std::sort(order.begin(), order.end());
+    for (const auto &choice : order) {
+      auto child = live;
+      child[branch] = Domain{1} << choice.second;
+      if (search(child, branch)) {
+        live.swap(child);
+        return true;
+      }
+      if (exhausted) break;
+    }
+    return false;
+  }
+
+ public:
+  std::uint64_t work = 0;
+  explicit DomainSearch(std::uint64_t budget) : limit(budget) {}
+
+  bool find(int nvars, const std::int32_t *literals, std::size_t literal_count,
+            const std::uint64_t *offsets, std::size_t clause_count, std::uint8_t *model) {
+    if (!spend(literal_count + clause_count)) return false;
+    std::vector<int> parent(nvars + 1);
+    std::iota(parent.begin(), parent.end(), 0);
+    auto root = [&](int v) {
+      while (v != parent[v]) {
+        parent[v] = parent[parent[v]];
+        v = parent[v];
+      }
+      return v;
+    };
+    std::vector<bool> present(nvars + 1);
+    for (std::size_t i = 0; i < literal_count; ++i) {
+      const int lit = literals[i];
+      if (lit < -nvars || lit > nvars || !lit) throw std::invalid_argument("domain literal outside declared range");
+      present[std::abs(lit)] = true;
+    }
+    for (std::size_t i = 0; i < clause_count; ++i) {
+      if (offsets[i + 1] - offsets[i] == 2) {
+        const auto start = offsets[i];
+        parent[root(std::abs(literals[start]))] = root(std::abs(literals[start + 1]));
+      }
+    }
+
+    std::vector<int> root_group(nvars + 1, -1), group(nvars + 1, -1), bit(nvars + 1), widths;
+    for (int v = 1; v <= nvars; ++v) {
+      if (!present[v]) continue;
+      int &id = root_group[root(v)];
+      if (id < 0) {
+        if (widths.size() == 64) return false;
+        id = static_cast<int>(widths.size());
+        widths.push_back(0);
+      }
+      if (widths[id] == 6) return false;
+      group[v] = id;
+      bit[v] = widths[id]++;
+    }
+    const int groups = static_cast<int>(widths.size());
+    std::vector<std::array<Domain, 6>> ones(groups);
+    for (int id = 0; id < groups; ++id) {
+      const int values = 1 << widths[id];
+      domains.push_back(values == 64 ? ~Domain{0} : (Domain{1} << values) - 1);
+      for (int value = 0; value < values; ++value)
+        for (int pos = 0; pos < widths[id]; ++pos)
+          if (value & (1 << pos)) ones[id][pos] |= Domain{1} << value;
+    }
+    const auto all = domains;
+    incident.resize(groups);
+    std::vector<int> indices(groups * groups, -1);
+    for (std::size_t i = 0; i < clause_count; ++i) {
+      int a = -1, b = -1;
+      Domain bad_a = ~Domain{0}, bad_b = ~Domain{0};
+      for (auto j = offsets[i]; j < offsets[i + 1]; ++j) {
+        const int lit = literals[j], v = std::abs(lit), id = group[v];
+        const Domain truth = ones[id][bit[v]];
+        const Domain falsifies = lit < 0 ? truth : (all[id] & ~truth);
+        if (a < 0 || a == id) { a = id; bad_a &= falsifies; }
+        else if (b < 0 || b == id) { b = id; bad_b &= falsifies; }
+        else return false;
+      }
+      if (a < 0) return false;
+      if (b < 0) { domains[a] &= ~bad_a; continue; }
+      if (!bad_a || !bad_b) continue;
+      if (b < a) { std::swap(a, b); std::swap(bad_a, bad_b); }
+      int &index = indices[a * groups + b];
+      if (index < 0) {
+        if (edges.size() == 1024) return false;
+        index = static_cast<int>(edges.size());
+        edges.push_back({a, b});
+        edges.back().forward.fill(all[b]);
+        edges.back().reverse.fill(all[a]);
+        incident[a].push_back(index);
+        incident[b].push_back(index);
+      }
+      if (!spend(domain_size(bad_a) + domain_size(bad_b))) return false;
+      auto &edge = edges[index];
+      // Exactly the pairs in bad_a x bad_b falsify this clause.
+      for (Domain vals = bad_a; vals; vals &= vals - 1) edge.forward[first_value(vals)] &= ~bad_b;
+      for (Domain vals = bad_b; vals; vals &= vals - 1) edge.reverse[first_value(vals)] &= ~bad_a;
+    }
+    if (!search(domains, -1)) return false;
+    for (int v = 1; v <= nvars; ++v)
+      model[v - 1] = present[v] ? (first_value(domains[group[v]]) >> bit[v]) & 1 : 0;
+    return true;
+  }
+};
+
+}  // namespace
+
+SPECTRA_EXPORT int spectra_g_native_domain_model(
+    std::uint32_t nvars, const std::int32_t *literals, std::size_t literal_count,
+    const std::uint64_t *offsets, std::size_t clause_count, std::uint64_t budget,
+    std::uint8_t *model, std::size_t model_size, std::uint64_t *work) {
+  last_error.clear();
+  try {
+    if (!work || (nvars && !model) || model_size != nvars) throw std::invalid_argument("invalid domain output buffer");
+    *work = 0;
+    if (!budget || nvars > 4096 || clause_count > 20000 || literal_count > 200000) return 0;
+    check_offsets(literals, literal_count, offsets, clause_count, "domain");
+    DomainSearch search(budget);
+    const bool found = search.find(static_cast<int>(nvars), literals, literal_count, offsets, clause_count, model);
+    *work = search.work;
+    return found ? 10 : 0;
+  } catch (const std::exception &error) {
+    last_error = error.what();
+    return -1;
+  } catch (...) {
+    last_error = "unknown native domain search exception";
     return -1;
   }
 }

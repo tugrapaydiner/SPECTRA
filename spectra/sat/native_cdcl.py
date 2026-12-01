@@ -620,6 +620,14 @@ class NativeCDCLRuntime:
             ctypes.POINTER(ctypes.c_size_t),
         ]
         self._library.spectra_g_native_solve.restype = ctypes.c_int
+        self._domain_model = getattr(self._library, "spectra_g_native_domain_model", None)
+        if self._domain_model is not None:
+            self._domain_model.argtypes = [
+                ctypes.c_uint32, ctypes.POINTER(ctypes.c_int32), ctypes.c_size_t,
+                ctypes.POINTER(ctypes.c_uint64), ctypes.c_size_t, ctypes.c_uint64,
+                ctypes.POINTER(ctypes.c_uint8), ctypes.c_size_t, ctypes.POINTER(ctypes.c_uint64),
+            ]
+            self._domain_model.restype = ctypes.c_int
         self._verify_drup = getattr(self._library, "spectra_g_native_verify_drup", None)
         if self._verify_drup is not None:
             self._verify_drup.argtypes = [
@@ -634,6 +642,29 @@ class NativeCDCLRuntime:
         self.signature = raw.decode("utf-8", "replace") if raw else ""
         if self.signature != "SPECTRA-G native CDCL v1":
             raise RuntimeError("native CDCL signature differs")
+
+    def _find_domain_model(self, nvars: int, clauses: tuple[Clause, ...], max_work: int):
+        """Try a bounded finite-domain search on admitted clauses and check any returned model."""
+        max_work = _uint64(max_work, "max_domain_work")
+        if not max_work or nvars > 4096 or len(clauses) > 20_000 or sum(map(len, clauses)) > 200_000:
+            return None, 0
+        if self._domain_model is None:
+            raise RuntimeError("native library lacks finite-domain search")
+        _, literals, offsets = _pack_canonical(clauses)
+        values = (ctypes.c_uint8 * nvars)()
+        work = ctypes.c_uint64()
+        code = self._domain_model(nvars, literals, len(literals), offsets, len(clauses),
+                                  max_work, values, nvars, ctypes.byref(work))
+        if code not in (0, 10) or work.value > max_work:
+            message = self._library.spectra_g_native_error() or b"invalid native domain result"
+            raise RuntimeError(message.decode("utf-8", "replace"))
+        if code == 0:
+            return None, work.value
+        model = tuple(map(bool, values))
+        if (any(value > 1 for value in values)
+                or not all(any(model[abs(lit) - 1] == (lit > 0) for lit in row) for row in clauses)):
+            raise RuntimeError("native domain model fails original CNF")
+        return model, work.value
 
     def _verify_drup_proof(
         self, nvars: int, clauses: Iterable[Iterable[int]], proof: DRUPProof, *,

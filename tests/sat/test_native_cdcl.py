@@ -1023,6 +1023,15 @@ def test_moderate_random_3sat_differential(runtime):
             assert (result.status == "SAT_VERIFIED") == expected
 
 
+def test_domain_model_handles_all_64_group_values(runtime):
+    rows = tuple((v, v + 1) for v in range(1, 6)) + tuple((v,) for v in range(1, 7))
+    rows += ((-6, 7, 8), (7, 8))
+    model, work = runtime._find_domain_model(8, rows, 10_000)
+    assert model is not None and all(model[:6])
+    assert all(any(model[abs(v) - 1] == (v > 0) for v in row) for row in rows)
+    assert 0 < work <= 10_000
+
+
 @pytest.mark.skipif(os.name != "posix", reason="GCC/Clang sanitizer contract")
 @pytest.mark.parametrize("sanitizer", ("undefined", "address,undefined"))
 def test_native_sanitizer_builds_execute_checked_unsat(tmp_path, sanitizer):
@@ -1040,6 +1049,7 @@ from spectra.sat.native_cdcl import (
     verify_direct_native_result, verify_native_result,
 )
 from tests.sat.test_native_cdcl import (
+    test_domain_model_handles_all_64_group_values,
     test_native_drup_follows_connected_implication_chains,
     test_native_drup_rejects_invalid_addition_after_watch_table_growth,
     test_direct_native_sparse_variables_preserve_original_evidence,
@@ -1050,6 +1060,7 @@ from tests.sat.test_native_cdcl import (
 )
 from tests.sat.test_native_binary_core import _check_raw_native_limits
 runtime = NativeCDCLRuntime(sys.argv[1])
+test_domain_model_handles_all_64_group_values(runtime)
 clauses = tuple(tuple(v if b else -v for v, b in enumerate(bits, 1)) for bits in product((False, True), repeat=5))
 for solve, verify in ((solve_general_native, verify_native_result),
                       (solve_cnf_native, verify_direct_native_result)):

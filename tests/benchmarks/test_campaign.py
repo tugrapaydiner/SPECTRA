@@ -864,6 +864,42 @@ def _crossing_grid_rows():
     return list(dict.fromkeys(rows))
 
 
+@pytest.mark.parametrize("work,strategy", [(100_000, "finite-domain"), (1, "native"), (0, "native")])
+def test_native_worker_checks_finite_domain_models(tmp_path, preprocessed_native_libraries, capsys, work, strategy):
+    from benchmarks.sat.campaign import main
+    from spectra.sat.drat import write_dimacs
+
+    rows = [(-1, -2), (-3, -4), (-5, -6), (1, 2, 3, 4), (-1, 3, 4), (1, 2, -5), (3, 4, 5, 6)]
+    cnf = write_dimacs(tmp_path / "input.cnf", 8, rows)
+    proof, stats = tmp_path / "proof", tmp_path / "stats"
+    assert main(["native", "--lrat", "--library", str(preprocessed_native_libraries[0]),
+                 "--cnf", str(cnf), "--proof", str(proof), "--stats", str(stats),
+                 "--max-domain-work", str(work)]) == 10
+    witness = tmp_path / "witness"
+    witness.write_text(capsys.readouterr().out)
+    check_model(cnf, witness, tmp_path / "complete.model")
+    assert json.loads(capsys.readouterr().out)["checked_clauses"] == len(rows)
+    receipt = json.loads(stats.read_text())
+    assert receipt["strategy"] == strategy and receipt.get("domain_work", 0) <= work
+    assert not proof.exists()
+
+
+def test_finite_domain_search_preserves_original_assignments(preprocessed_native_libraries):
+    from itertools import product
+    from spectra.sat.native_cdcl import NativeCDCLRuntime
+
+    runtime = NativeCDCLRuntime(preprocessed_native_libraries[0])
+    assignments = list(product((False, True), repeat=4))
+    blocked = [tuple(-v if value else v for v, value in enumerate(bits, 1)) for bits in assignments]
+    for keep in range(len(blocked) + 1):
+        rows = ((1, 2), (-3, 4), *(row for i, row in enumerate(blocked) if i != keep))
+        valid = [bits for bits in assignments
+                 if all(any(bits[abs(v) - 1] == (v > 0) for v in row) for row in rows)]
+        model, work = runtime._find_domain_model(4, rows, 10_000)
+        assert model == (valid[0] if valid else None)
+        assert 0 < work <= 10_000
+
+
 def test_native_lrat_replays_search_and_structural_answers(tmp_path, preprocessed_native_libraries):
     from benchmarks.sat.campaign import main
 
@@ -898,6 +934,7 @@ def test_native_lrat_replays_search_and_structural_answers(tmp_path, preprocesse
         ("lifted-proof", dimacs(_preprocessed_unsat_rows()),
          ["--binary-library", str(binary)], "native"),
         ("coupled", dimacs(coupled), ["--max-conflicts", "0"], "coupled-parity"),
+        ("domain-fallback", "p cnf 1 2\n1 0\n-1 0\n", ["--max-domain-work", "1000"], "native"),
         ("separate-systems", dimacs(extra + shifted, 10), ["--max-conflicts", "0"], "coupled-parity"),
         ("crossing-grid", dimacs(grid, 24),
          ["--max-conflicts", "0", "--max-proof-bytes", str(2 << 10)], "coupled-parity"),
