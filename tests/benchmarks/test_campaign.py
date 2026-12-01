@@ -85,12 +85,36 @@ def test_model_checker_rejects_wrong_contradictory_out_of_range_and_malformed(tm
     assert not (tmp_path / "complete.model").exists()
 
 
-def test_model_checker_independently_completes_absent_variables_and_retains_full_model(tmp_path):
-    cnf, out = tmp_path / "input.cnf", tmp_path / "stdout.txt"
-    cnf.write_text("p cnf 3 2\n1 2 0\n-3 0\n")
+@pytest.mark.parametrize("suffix,compress", [(".cnf", bytes), (".cnf.gz", gzip.compress), (".cnf.xz", lzma.compress)])
+def test_model_checker_independently_completes_absent_variables_and_retains_full_model(tmp_path, suffix, compress):
+    cnf, out = tmp_path / ("input" + suffix), tmp_path / "stdout.txt"
+    cnf.write_bytes(compress(b"p cnf 3 2\n1\n2 0 -3 0\n"))
     out.write_text("s SATISFIABLE\nv 1 0\n")
     check_model(cnf, out, tmp_path / "complete.model")
     assert "v 1 -2 -3\n" in (tmp_path / "complete.model").read_text()
+
+
+@pytest.mark.parametrize("compressed", [False, True])
+def test_model_checker_rejects_a_source_replaced_after_admission(tmp_path, monkeypatch, compressed):
+    from benchmarks.sat import campaign
+
+    content = b"c original\np cnf 1 1\n1 0\n"
+    cnf = tmp_path / ("input.cnf.gz" if compressed else "input.cnf")
+    cnf.write_bytes(gzip.compress(content, mtime=1) if compressed else content)
+    changed = gzip.compress(content, mtime=2) if compressed else content.replace(b"original", b"modified")
+    admit = campaign.admit_cnf
+
+    def replace_after_read(path):
+        receipt = admit(path)
+        path.write_bytes(changed)
+        return receipt
+
+    monkeypatch.setattr(campaign, "admit_cnf", replace_after_read)
+    witness, output = tmp_path / "witness", tmp_path / "complete.model"
+    witness.write_text("v 1 0\n")
+    with pytest.raises(ValueError, match="differs from admission"):
+        check_model(cnf, witness, output)
+    assert not output.exists()
 
 
 def test_empty_clause_never_accepts_model(tmp_path):

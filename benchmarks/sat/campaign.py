@@ -32,7 +32,7 @@ import sys
 import tempfile
 import time
 
-from spectra.sat.admission import admit_cnf
+from spectra.sat.admission import _open_dimacs, admit_cnf
 from benchmarks.sat.official_score import score_bytes
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -391,6 +391,7 @@ def check_model(cnf: Path, stdout: Path, output: Path) -> None:
     assignment if every original clause is satisfied; it never solves for missing
     values. Both the verbatim witness and this explicit completion are retained.
     """
+    cnf = cnf.resolve(strict=True)
     receipt = admit_cnf(cnf)
     values = bytearray(receipt.declared_variables + 1)
     assigned = 0
@@ -424,10 +425,10 @@ def check_model(cnf: Path, stdout: Path, output: Path) -> None:
         raise ValueError("SAT answer lacks a terminated DIMACS witness")
     satisfied = False
     clauses = 0
-    with cnf.open(encoding="ascii") as stream:
-        for line in stream:
+    with _open_dimacs(cnf, receipt.source_bytes, receipt.dimacs_bytes) as (decoded, _, source):
+        while line := decoded.readline():
             fields = line.split()
-            if not fields or line.strip().startswith(("c", "p")):
+            if not fields or fields[0].startswith((b"c", b"p")):
                 continue
             for token in fields:
                 literal = int(token)
@@ -437,8 +438,12 @@ def check_model(cnf: Path, stdout: Path, output: Path) -> None:
                         raise ValueError(f"model fails original clause {clauses}")
                     satisfied = False
                 else:
+                    if abs(literal) > receipt.declared_variables:
+                        raise ValueError("model checker literal exceeds admitted variable count")
                     value = values[abs(literal)] == 1
                     satisfied |= value if literal > 0 else not value
+    if decoded.hash.hexdigest() != receipt.dimacs_sha256 or source.hash.hexdigest() != receipt.source_sha256:
+        raise ValueError("model checker input differs from admission receipt")
     if clauses != receipt.declared_clauses:
         raise ValueError("model checker clause count differs")
     with output.open("x", encoding="ascii", newline="\n") as stream:
