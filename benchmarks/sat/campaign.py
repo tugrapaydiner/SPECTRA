@@ -384,6 +384,34 @@ def stage_input(source: Path, expected_hash: str, output: Path, maximum_bytes: i
     write_json(output.with_name("admission.json"), record)
 
 
+def _model_tokens(stream):
+    model_line = None
+    pending = []
+    while chunk := stream.readline(64 << 10):
+        if model_line is not False:
+            fields = chunk.split()
+            if pending and (chunk[0].isspace() or chunk[-1].isspace() or len(fields) > 1):
+                if not chunk[0].isspace():
+                    pending.append(fields.pop(0))
+                fields.insert(0, "".join(pending))
+                pending.clear()
+            if not chunk[-1].isspace():
+                pending.append(fields.pop())
+            if model_line is None:
+                if fields:
+                    model_line = fields.pop(0) == "v"
+                elif pending and pending != ["v"]:
+                    model_line = False
+            if model_line:
+                yield from fields
+            elif model_line is False:
+                pending.clear()
+        if chunk.endswith("\n"):
+            model_line = None
+    if model_line and pending:
+        yield "".join(pending)
+
+
 def check_model(cnf: Path, stdout: Path, output: Path) -> None:
     """Check every original clause using a separate streaming assignment checker.
 
@@ -395,33 +423,27 @@ def check_model(cnf: Path, stdout: Path, output: Path) -> None:
     receipt = admit_cnf(cnf)
     values = bytearray(receipt.declared_variables + 1)
     assigned = 0
-    saw_model = False
     terminated = False
     with stdout.open(encoding="ascii", errors="strict") as stream:
-        for line in stream:
-            fields = line.split()
-            if not fields or fields[0] != "v":
+        for token in _model_tokens(stream):
+            if terminated:
+                raise ValueError("model has data after its final zero")
+            if not token.removeprefix("-").isdigit():
+                raise ValueError("malformed model literal")
+            literal = int(token)
+            if not literal:
+                terminated = True
                 continue
-            saw_model = True
-            for token in fields[1:]:
-                if terminated:
-                    raise ValueError("model has data after its final zero")
-                if re.fullmatch(r"-?[0-9]+", token) is None:
-                    raise ValueError("malformed model literal")
-                literal = int(token)
-                if not literal:
-                    terminated = True
-                    continue
-                variable = abs(literal)
-                if variable > receipt.declared_variables:
-                    raise ValueError("model variable exceeds DIMACS header")
-                sign = 1 if literal > 0 else 2
-                if values[variable] and values[variable] != sign:
-                    raise ValueError("contradictory model assignments")
-                if not values[variable]:
-                    assigned += 1
-                values[variable] = sign
-    if not saw_model or not terminated:
+            variable = abs(literal)
+            if variable > receipt.declared_variables:
+                raise ValueError("model variable exceeds DIMACS header")
+            sign = 1 if literal > 0 else 2
+            if values[variable] and values[variable] != sign:
+                raise ValueError("contradictory model assignments")
+            if not values[variable]:
+                assigned += 1
+            values[variable] = sign
+    if not terminated:
         raise ValueError("SAT answer lacks a terminated DIMACS witness")
     satisfied = False
     clauses = 0

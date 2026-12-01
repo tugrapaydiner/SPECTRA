@@ -117,6 +117,23 @@ def test_model_checker_rejects_a_source_replaced_after_admission(tmp_path, monke
     assert not output.exists()
 
 
+@pytest.mark.parametrize("last", ["-123 0", "-12x 0"])
+def test_model_checker_handles_literals_split_across_read_buffers(tmp_path, last):
+    cnf, witness, output = tmp_path / "input.cnf", tmp_path / "witness", tmp_path / "complete.model"
+    cnf.write_text("p cnf 123 2\n1 0\n-123 0\n")
+    with witness.open("w", encoding="ascii", newline="\n") as stream:
+        stream.write("c" * 65536 + " v -1 0\n")
+        stream.write(" " * 65535 + "v 1\n")
+        stream.write("v " + "1 " * 32766 + last)
+    if "x" in last:
+        with pytest.raises(ValueError, match="malformed model literal"):
+            check_model(cnf, witness, output)
+        assert not output.exists()
+    else:
+        check_model(cnf, witness, output)
+        assert output.read_text().splitlines()[-2].endswith(" -123")
+
+
 def test_empty_clause_never_accepts_model(tmp_path):
     cnf, out = tmp_path / "input.cnf", tmp_path / "stdout.txt"
     cnf.write_text("p cnf 0 1\n0\n")
