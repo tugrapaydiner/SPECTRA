@@ -845,6 +845,8 @@ def test_native_lrat_replays_search_and_structural_answers(tmp_path, preprocesse
 
     grid = _crossing_grid_rows()
     signed_grid = [tuple(-v if abs(v) % 3 == 0 else v for v in row) for row in grid]
+    extra = [(1, -2), (-1, 2), (3, -4), (-3, 4), (-2, -3)]
+    shifted = [tuple(v + 4 if v > 0 else v - 4 for v in row) for row in coupled]
     cases = [
         ("search", "p cnf 2 5\n1 -1 0\n1 1 2 0\n-1 2 0\n1 -2 0\n-1 -2 0\n", [], "native"),
         ("input-empty", "p cnf 2 3\n1 1 2 0\n0\n-2 0\n",
@@ -855,11 +857,13 @@ def test_native_lrat_replays_search_and_structural_answers(tmp_path, preprocesse
         ("lifted-proof", dimacs(_preprocessed_unsat_rows()),
          ["--binary-library", str(binary)], "native"),
         ("coupled", dimacs(coupled), ["--max-conflicts", "0"], "coupled-parity"),
+        ("separate-systems", dimacs(extra + shifted, 10), ["--max-conflicts", "0"], "coupled-parity"),
         ("crossing-grid", dimacs(grid, 24),
          ["--max-conflicts", "0", "--max-proof-bytes", str(2 << 10)], "coupled-parity"),
         ("signed-crossing-grid", dimacs(signed_grid, 24),
          ["--max-conflicts", "0", "--max-proof-bytes", str(4 << 10)], "coupled-parity"),
         ("relaxed", dimacs(coupled[:-1]), [], "native"),
+        ("separate-relaxed", dimacs(extra + shifted[:-1], 10), [], "native"),
         ("pigeons", "p cnf 3 6\n1 2 0\n-1 -2 0\n1 3 0\n-1 -3 0\n2 3 0\n-2 -3 0\n",
          ["--max-conflicts", "0"], "pigeonhole"),
     ]
@@ -874,7 +878,7 @@ def test_native_lrat_replays_search_and_structural_answers(tmp_path, preprocesse
         receipt = json.loads(stats.read_text())
         assert receipt["schema"] == "spectra.general_campaign_native_lrat_stats.v1"
         assert receipt["strategy"] == strategy
-        if name in ("preprocessed", "relaxed"):
+        if name in ("preprocessed", "relaxed", "separate-relaxed"):
             assert status == 10 and not proof.exists()
             continue
         assert status == 20 and proof.is_file()

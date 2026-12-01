@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from functools import cache
 from itertools import combinations
 from typing import NamedTuple
 
@@ -71,18 +72,36 @@ def _components(equations):
             incident[v].append(index)
     unseen = set(range(len(equations)))
     components = []
-    while unseen and len(components) < 2:
-        seed = min(unseen)
+    owner = {}
+    for seed in range(len(equations)):
+        if seed not in unseen:
+            continue
         unseen.remove(seed)
         queue = [seed]
         for index in queue:
             for v in equations[index].variables:
+                owner[v] = len(components)
                 for other in incident.pop(v, ()):
                     if other in unseen:
                         unseen.remove(other)
                         queue.append(other)
         components.append(sorted(queue))
-    return components if not unseen else []
+    return components, owner
+
+
+def _couplings(clauses, owner):
+    groups = defaultdict(list)
+    for number, row in enumerate(clauses, 1):
+        if len(row) != 2:
+            continue
+        a, b = row
+        i, j = owner.get(abs(a)), owner.get(abs(b))
+        if i is None or j is None or i == j:
+            continue
+        if i > j:
+            i, j, a, b = j, i, b, a
+        groups[i, j].append((number, a, b))
+    return groups
 
 
 def _affine_space(equations, component):
@@ -119,22 +138,11 @@ def _affine_space(equations, component):
     return _Space(basis, forms, reasons)
 
 
-def _conflicting_pairs(clauses, left, right):
+def _conflicting_pairs(pairs, left, right, reductions_left):
     width = len(left.basis)
     if width * len(right.basis) > 65_536:
-        return None
-    pairs = []
-    for number, row in enumerate(clauses, 1):
-        if len(row) == 2:
-            a, b = row
-            if abs(a) in right.forms:
-                a, b = b, a
-            if abs(a) in left.forms and abs(b) in right.forms:
-                pairs.append((number, a, b))
-    if len(pairs) > 4096:
-        return None
+        return None, reductions_left
     pivots = {}
-    steps = 0
     for index, (_, a, b) in enumerate(pairs):
         x, y = left.forms[abs(a)] ^ (a > 0), right.forms[abs(b)] ^ (b > 0)
         product = 0  # The indicators that falsify this binary clause cannot both be one.
@@ -146,15 +154,15 @@ def _conflicting_pairs(clauses, left, right):
             if pivot not in pivots:
                 pivots[pivot] = product, reason
                 break
+            if not reductions_left:
+                return None, 0
             other, source = pivots[pivot]
             product ^= other
             reason ^= source
-            steps += 1
-            if steps > 100_000:
-                return None
+            reductions_left -= 1
         if product == 1:
-            return [pairs[j] for j in _bits(reason)]
-    return None
+            return [pairs[j] for j in _bits(reason)], reductions_left
+    return None, reductions_left
 
 
 def _multipliers(left, right, terms):
@@ -221,11 +229,24 @@ def conflicting_product_rows(nvars, clauses):
     equations = _equations(clauses)
     if not 2 <= len(equations) <= 2048:
         return None
-    components = _components(equations)
-    if len(components) != 2:
-        return None
-    spaces = [_affine_space(equations, component) for component in components]
-    if any(space is None for space in spaces):
-        return None
-    pairs = _conflicting_pairs(clauses, *spaces)
-    return _linearize(equations, components, spaces, pairs) if pairs else None
+    components, owner = _components(equations)
+
+    @cache
+    def space(index):
+        return _affine_space(equations, components[index])
+
+    reductions_left = 100_000
+    for (i, j), pairs in _couplings(clauses, owner).items():
+        if len(pairs) > 4096:
+            continue
+        left, right = space(i), space(j)
+        if left is None or right is None:
+            continue
+        witness, reductions_left = _conflicting_pairs(pairs, left, right, reductions_left)
+        if witness:
+            rows = _linearize(equations, (components[i], components[j]), (left, right), witness)
+            if rows:
+                return rows
+        if not reductions_left:
+            break
+    return None
