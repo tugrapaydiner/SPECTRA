@@ -11,7 +11,7 @@ check every reduction step from the original CNF without trusting a solver answe
 """
 from __future__ import annotations
 
-from collections import deque
+from collections import defaultdict, deque
 from dataclasses import dataclass
 import hashlib
 from itertools import chain
@@ -131,7 +131,7 @@ def canonical_cnf(
     """
     if type(nvars) is not int or not 0 <= nvars <= 10_000_000:
         raise ValueError("nvars must be an exact integer in [0, 10000000]")
-    rows: set[Clause] = set()
+    by_length: defaultdict[int, set[Clause]] = defaultdict(set)
     try:
         iterator = iter(clauses)
     except TypeError as exc:
@@ -141,22 +141,24 @@ def canonical_cnf(
             row = tuple(clause)
         except TypeError as exc:
             raise ValueError("each clause must be iterable") from exc
-        if len(row) <= 1:
-            if row:
-                _validate_literal(row[0], nvars)
-            rows.add(row)
-            continue
-        values: set[int] = set()
-        tautology = False
+        previous = 0
+        ordered = True
         for literal in row:
-            value = _validate_literal(literal, nvars)
-            if -value in values:
-                tautology = True
-            values.add(value)
-        if tautology:
-            continue
-        rows.add(tuple(sorted(values, key=lambda value: (abs(value), value))))
-    return tuple(sorted(rows, key=lambda row: (len(row), row)))
+            variable = abs(_validate_literal(literal, nvars))
+            if variable <= previous:
+                ordered = False
+            previous = variable
+        if not ordered:
+            values = set(row)
+            if any(-literal in values for literal in values):
+                continue
+            row = tuple(sorted(values, key=abs))
+        by_length[len(row)].add(row)
+
+    result = []
+    for width in sorted(by_length):
+        result.extend(sorted(by_length.pop(width)))
+    return tuple(result)
 
 
 def canonical_sha256(nvars: int, clauses: tuple[Clause, ...]) -> str:

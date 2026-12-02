@@ -102,6 +102,17 @@ def test_unit_propagation_lifts_fixed_original_values():
             assert model_satisfies(4, clauses, original)
 
 
+def test_canonicalization_reuses_ordered_immutable_clauses():
+    first = (-2, 4)
+    second = (1, 3, -4)
+    rows = (second, first, (3, -1, 3), (-3, 3))
+
+    result = canonical_cnf(4, iter(rows))
+    assert result == ((-2, 4), (-1, 3), (1, 3, -4))
+    assert result[0] is first
+    assert result[2] is second
+
+
 def test_canonicalization_validates_before_removing_tautologies():
     assert canonical_cnf(
         3,
