@@ -940,6 +940,30 @@ def _crossing_grid_rows():
     return list(dict.fromkeys(rows))
 
 
+def test_native_worker_checks_packed_choice_input(tmp_path, preprocessed_native_libraries, capsys):
+    from benchmarks.sat.campaign import main
+
+    cnf = tmp_path / "choice.cnf"
+    count = 84_000
+    cnf.write_bytes(f"p cnf 4096 {count + 1}\n1 2 3 0\n".encode("ascii") + b"-4095 -4096 0\n" * count)
+    stats = tmp_path / "stats"
+    assert main(["native", "--lrat", "--library", str(preprocessed_native_libraries[0]),
+                 "--cnf", str(cnf), "--proof", str(tmp_path / "proof"), "--stats", str(stats),
+                 "--max-conflicts", "0"]) == 10
+    witness = tmp_path / "witness"
+    witness.write_text(capsys.readouterr().out, encoding="ascii")
+    check_model(cnf, witness, tmp_path / "model")
+    measured = json.loads(stats.read_text())
+    assert measured["strategy"] == "ordered-choices" and measured["stats"]["conflicts"] == 0
+    assert measured["backend_called"] and measured["native_call_seconds"] <= measured["worker_seconds"]
+
+    with cnf.open("r+b") as stream:
+        stream.seek(-len(b"-4095 -4096 0\n"), os.SEEK_END)
+        stream.write(b"-4095 -4097 0\n")
+    from benchmarks.sat.campaign import _try_ordered_choice_model
+    assert _try_ordered_choice_model(cnf, preprocessed_native_libraries[0]) is None
+
+
 @pytest.mark.parametrize("work,strategy", [(100_000, "finite-domain"), (1, "native"), (0, "native")])
 def test_native_worker_checks_finite_domain_models(tmp_path, preprocessed_native_libraries, capsys, work, strategy):
     from benchmarks.sat.campaign import main

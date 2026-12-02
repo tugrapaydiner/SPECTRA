@@ -752,6 +752,21 @@ struct Solver {
     qhead = trail.size();
   }
 
+  bool has_choice_clauses() const {
+    bool choices = false, exclusions = false;
+    for (const auto &clause : clauses) {
+      const auto &row = clause.lits;
+      if (row.size() == 2 && row[0] < 0 && row[1] < 0) {
+        exclusions = true;
+      } else if (row.size() >= 3 && std::all_of(row.begin(), row.end(), [](int lit) { return lit > 0; })) {
+        choices = true;
+      } else {
+        return false;
+      }
+    }
+    return choices && exclusions;
+  }
+
   int choose_variable() {
     while (!variable_heap.empty()) {
       const int var = pop_heap();
@@ -809,6 +824,7 @@ struct Solver {
       return 20;
     }
 
+    int next_positive = has_choice_clauses() ? 1 : 0;
     RestartHistory restart_history;
     std::uint64_t next_reduction = 512;
     std::uint64_t reduction_span = 512;
@@ -816,6 +832,7 @@ struct Solver {
     while (true) {
       conflict = propagate();
       if (conflict >= 0) {
+        next_positive = 0;  // Resume activity-based decisions after the first conflict.
         ++stats.conflicts;
         if (decision_level() == 0) {
           proof_clause_ids.push_back(-1);
@@ -851,15 +868,17 @@ struct Solver {
         continue;
       }
 
-      const int var = choose_variable();
-      // Every unassigned variable occurring in a clause is represented in the
-      // heap. If none remains unassigned and propagation found no conflict,
-      // the complete relevant assignment satisfies the formula.  Variables that
-      // never occur are left false in the serialized model.
-      if (!var) return 10;
+      int var;
+      if (next_positive) {
+        while (next_positive <= nvars && (values[next_positive] || !occurs[next_positive])) ++next_positive;
+        var = next_positive <= nvars ? next_positive++ : 0;
+      } else {
+        var = choose_variable();
+      }
+      if (!var) return 10;  // All variables occurring in clauses have been assigned.
       trail_limits.push_back(static_cast<int>(trail.size()));
       ++stats.decisions;
-      const int sign = phases[static_cast<std::size_t>(var)] >= 0 ? 1 : -1;
+      const int sign = next_positive || phases[static_cast<std::size_t>(var)] >= 0 ? 1 : -1;
       if (!enqueue(sign * var, -1)) throw std::logic_error("decision assignment failed");
     }
   }

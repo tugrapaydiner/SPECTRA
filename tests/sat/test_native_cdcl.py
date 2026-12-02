@@ -585,6 +585,28 @@ def test_native_pure_literals_preserve_models_and_original_proofs(runtime, sign,
             assert result.stats.conflicts == 0
 
 
+def test_native_positive_choices_can_solve_with_zero_conflicts(runtime):
+    clauses = [
+        (1, 2, 3), (4, 5, 6), (7, 8, 9),
+        (-1, -2), (-1, -3), (-8, -9), (-1, -8), (-1, -9),
+        (-2, -7), (-3, -7), (-4, -8), (-6, -9),
+    ]
+    result = solve_cnf_native(runtime, 9, clauses, max_conflicts=0)
+    assert result.status == "SAT_VERIFIED"
+    assert verify_direct_native_result(9, clauses, result)
+
+
+def test_native_conflicting_choices_produce_an_original_proof(runtime):
+    choices = [(1, 2, 3), (4, 5, 6), (7, 8, 9), (10, 11, 12)]
+    clauses = list(choices)
+    for i, left in enumerate(choices):
+        for right in choices[i + 1:]:
+            clauses.extend((-a, -b) for a, b in zip(left, right))
+    result = solve_cnf_native(runtime, 12, clauses)
+    assert result.status == "UNSAT_VERIFIED"
+    assert verify_direct_native_result(12, clauses, result)
+
+
 def test_direct_native_budget_is_unknown(runtime):
     clauses = all_blocking_clauses(5)
     result = solve_cnf_native(runtime, 5, clauses, max_conflicts=0)

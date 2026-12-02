@@ -577,6 +577,77 @@ def _structural_lrat(admitted, path, limits):
     return "native", None
 
 
+def _try_ordered_choice_model(path, library):
+    """Pack a bounded plain DIMACS choice formula for a zero-conflict native solve."""
+    import ctypes
+    from array import array
+
+    from benchmarks.sat.competition_input import _source_identity
+    from spectra.sat.native_cdcl import NativeCDCLRuntime
+
+    source = Path(path)
+    limit = 4 << 20
+    if not source.is_file() or not (1 << 20) < source.stat().st_size <= limit:
+        return None
+    with source.open("rb") as stream:
+        header = stream.readline(64)
+        counts = header.split()
+        if len(counts) != 4 or counts[:2] != [b"p", b"cnf"] or not all(f.isdigit() for f in counts[2:]):
+            return None
+        nvars, nrows = map(int, counts[2:])
+        if (not 0 < nvars <= 4096 or not 32_768 < nrows <= 262_144
+                or header != f"p cnf {nvars} {nrows}\n".encode("ascii")):
+            return None
+        raw = stream.read(limit - len(header) + 1)
+    if len(raw) + len(header) > limit:
+        return None
+
+    positive = {str(v).encode("ascii"): v for v in range(1, nvars + 1)}
+    negative = {b"-" + token: -v for token, v in positive.items()}
+    literals, offsets = array("i"), array("Q", [0])
+    rows = io.BytesIO(raw)
+    choices = exclusions = False
+    try:
+        while line := rows.readline(8192):
+            fields = line.split(b" ")
+            if fields.pop() != b"0\n" or len(offsets) > nrows:
+                return None
+            if len(fields) == 2:
+                literals.append(negative[fields[0]])
+                literals.append(negative[fields[1]])
+                exclusions = True
+            elif len(fields) >= 3:
+                literals.extend(map(positive.__getitem__, fields))
+                choices = True
+            else:
+                return None
+            offsets.append(len(literals))
+    except KeyError:
+        return None
+    if (len(offsets) != nrows + 1 or not (choices and exclusions)
+            or literals.itemsize != ctypes.sizeof(ctypes.c_int32)
+            or offsets.itemsize != ctypes.sizeof(ctypes.c_uint64)):
+        return None
+
+    runtime = NativeCDCLRuntime(library)
+    literal_view = (ctypes.c_int32 * len(literals)).from_buffer(literals)
+    offset_view = (ctypes.c_uint64 * len(offsets)).from_buffer(offsets)
+    started = time.perf_counter()
+    status, model, _, stats = runtime._solve_buffers(nvars, literal_view, offset_view, 0, 0)
+    elapsed = time.perf_counter() - started
+    if status != 10:
+        return None
+    true_tokens = {str(i if value else -i).encode("ascii") for i, value in enumerate(model, 1)}
+    rows.seek(0)
+    if not all(any(token in true_tokens for token in line.split()[:-1]) for line in rows):
+        raise ValueError("native choice model fails an original clause")
+    expected = hashlib.sha256(header)
+    expected.update(raw)
+    if _source_identity(source, limit) != (len(header) + len(raw), expected.hexdigest()):
+        raise ValueError("choice input changed during native solve")
+    return model, stats, elapsed
+
+
 def native_worker(args: argparse.Namespace) -> int:
     from benchmarks.sat.competition_input import admit_and_load_cnf
     from spectra.sat.native_cdcl import NativeCDCLRuntime, NativeStats, _pack_cnf, _uint64, write_drup
@@ -591,16 +662,19 @@ def native_worker(args: argparse.Namespace) -> int:
         for name in ("max_proof_clauses", "max_proof_literals", "max_proof_bytes"):
             _uint64(getattr(args, name), name)
     started = time.perf_counter()
-    admitted = admit_and_load_cnf(args.cnf, defer_large=binary_library is None)
-    runtime = NativeCDCLRuntime(args.library)
+    ordered = _try_ordered_choice_model(args.cnf, args.library) if binary_library is None else None
+    if ordered is None:
+        admitted = admit_and_load_cnf(args.cnf, defer_large=binary_library is None)
+        runtime = NativeCDCLRuntime(args.library)
     strategy, structural_status = "native", None
     if lrat:
         limits = (args.max_proof_clauses, args.max_proof_literals, args.max_proof_bytes)
         structural_started = time.perf_counter()
-        strategy, structural_status = _structural_lrat(admitted, args.proof, limits)
+        if ordered is None:
+            strategy, structural_status = _structural_lrat(admitted, args.proof, limits)
         structural_seconds = time.perf_counter() - structural_started
     candidate, search_stats = None, {}
-    if structural_status is None and domain_budget:
+    if ordered is None and structural_status is None and domain_budget:
         search_started = time.perf_counter()
         candidate, work = runtime._find_domain_model(admitted.nvars, admitted.clauses, domain_budget)
         search_stats.update(domain_work=work, max_domain_work=domain_budget,
@@ -608,7 +682,12 @@ def native_worker(args: argparse.Namespace) -> int:
         if candidate is not None:
             strategy, structural_status = "finite-domain", 10
             search_stats["strategy"] = strategy
-    if structural_status is not None:
+    if ordered is not None:
+        model, stats, native_elapsed = ordered
+        status, proof, strategy = 10, None, "ordered-choices"
+        metadata = {"backend_called": True, "native_call_seconds": native_elapsed,
+                    "strategy": strategy, "proof_generation_included_in_solve": False}
+    elif structural_status is not None:
         status, model, proof = structural_status, candidate if candidate is not None else (), None
         stats = NativeStats(0, 0, 0, 0, 0, 0, 0, 0)
         native_elapsed = search_stats.get("domain_seconds", 0.0)
