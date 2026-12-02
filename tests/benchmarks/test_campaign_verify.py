@@ -579,6 +579,35 @@ def test_replay_of_oversized_checker_scratch_keeps_the_failed_verdict(tmp_path, 
     seal(root)
 
 
+def test_compressed_admission_replays_without_a_writable_temporary_directory(compressed_base, monkeypatch):
+    monkeypatch.setattr(verifier.tempfile, "gettempdir", lambda: str(compressed_base))
+    pin = digest(compressed_base / "evidence-sha256.json")
+    result = verify_campaign(compressed_base, expected_manifest_sha256=pin)
+    assert result["input_checks"]["reparsed_retained_inputs"] == 1
+    assert result["compressed_files_decoded_and_verified"] == 3
+    assert digest(compressed_base / "evidence-sha256.json") == pin
+
+
+def test_replay_detects_a_reencoded_input_between_storage_check_and_admission(tmp_path, compressed_base, monkeypatch):
+    archive = Path(shutil.copytree(compressed_base, tmp_path / "archive"))
+    admission = verifier._Archive.admission
+
+    def reencode(self, path, limit):
+        stored = self.physical(path)
+        original = stored.read_bytes()
+        changed = lzma.compress(lzma.decompress(original), preset=1, check=lzma.CHECK_CRC32)
+        assert len(changed) < len(original)
+        stored.write_bytes(changed)
+        try:
+            return admission(self, path, limit)
+        finally:
+            stored.write_bytes(original)
+
+    monkeypatch.setattr(verifier._Archive, "admission", reencode)
+    with pytest.raises(VerificationError, match="stored CNF identity during admission"):
+        verify_campaign(archive, expected_manifest_sha256=digest(archive / "evidence-sha256.json"))
+
+
 def test_compressed_archive_decodes_identities_and_rechecks_complete_model(compressed_base):
     pin = digest(compressed_base / "evidence-sha256.json")
     result = verify_campaign(compressed_base, recheck_models=True, checker_timeout=5, checker_memory_mib=256, checker_output_mib=16)

@@ -31,12 +31,13 @@ import tempfile
 from typing import Mapping
 
 from benchmarks.sat.campaign import checker_resource_diagnostic, digest, load_inventory, load_solvers, run_process, score_campaign
-from spectra.sat.admission import _open_dimacs, admit_cnf
+from spectra.sat.admission import _open_dimacs, _parse_dimacs, admit_cnf
 
 MANIFEST = "evidence-sha256.json"
 CLAIM = "Exposed declared-field development measurement only; no leadership or hidden-set claim."
 MAX_METADATA_BYTES = 32 << 20
 MAX_CELLS = 100_000
+XZ_MEMORY_LIMIT = 64 << 20
 SOLVED = {"SAT_VERIFIED": "sat-verified", "UNSAT_VERIFIED": "unsat-verified"}
 FINAL_STATUSES = {*SOLVED, "ADMISSION_FAILURE", "SOURCE_IDENTITY_FAILURE", "TIMEOUT", "RESOURCE_FAILURE",
                   "INVALID_OUTPUT", "UNKNOWN", "INVALID_INPUT_MUTATION", "UNAVAILABLE_CHECKER", "CHECKER_TIMEOUT",
@@ -158,7 +159,7 @@ def _verify_inventory(root: Path, expected_manifest_sha256: str | None) -> tuple
 
 def _decoded_chunks(path: Path, expected_bytes: int):
     """Bound both decoded size and XZ dictionary memory for untrusted archives."""
-    decoder = lzma.LZMADecompressor(format=lzma.FORMAT_XZ, memlimit=64 << 20)
+    decoder = lzma.LZMADecompressor(format=lzma.FORMAT_XZ, memlimit=XZ_MEMORY_LIMIT)
     size = 0
     with path.open("rb") as stream:
         while not decoder.eof:
@@ -276,15 +277,20 @@ class _Archive:
             shutil.copyfileobj(incoming, outgoing, length=1 << 20)
 
     def admission(self, path: Path, limit: int) -> dict:
-        if self.name(path) in self.storage:
-            # The strict admission reader accepts plain/gzip files. Materialize
-            # one original CNF at a time, never the whole archive or its proofs.
-            with _temporary_outside(self.root, "spectra-admission-") as temporary:
-                target = Path(temporary) / path.name
-                _require(not target.is_relative_to(self.root), "admission workspace is inside evidence")
-                self.copy(path, target)
-                return asdict(admit_cnf(target, max_source_bytes=limit, max_dimacs_bytes=limit))
-        return asdict(admit_cnf(path, max_source_bytes=limit, max_dimacs_bytes=limit))
+        entry = self.storage.get(self.name(path))
+        if entry is None:
+            return asdict(admit_cnf(path, max_source_bytes=limit, max_dimacs_bytes=limit))
+        stored = self.root / entry["stored_path"]
+        streams = _open_dimacs(stored, entry["stored_bytes"], min(limit, entry["uncompressed_bytes"]),
+                               xz_memory_limit=XZ_MEMORY_LIMIT)
+        receipt = _parse_dimacs(stored.name, streams)
+        _same((receipt.source_bytes, receipt.source_sha256), (entry["stored_bytes"], entry["stored_sha256"]),
+              "stored CNF identity during admission")
+        _same((receipt.dimacs_bytes, receipt.dimacs_sha256), (entry["uncompressed_bytes"], entry["uncompressed_sha256"]),
+              "decoded CNF identity during admission")
+        # The campaign admitted the plain input before archiving it.
+        return {**asdict(receipt), "source_name": path.name, "compression": "none",
+                "source_bytes": receipt.dimacs_bytes, "source_sha256": receipt.dimacs_sha256}
 
 
 def _lines(path: Path, archive: _Archive | None = None):

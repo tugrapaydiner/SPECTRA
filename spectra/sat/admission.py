@@ -8,7 +8,7 @@ an instance is favourable to SPECTRA.
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import asdict, dataclass
 import gzip
 import hashlib
@@ -95,8 +95,9 @@ def _positive_int(value: int, name: str) -> int:
 class _XZReader(io.RawIOBase):
     """Decode concatenated XZ streams and consume their four-byte-aligned padding."""
 
-    def __init__(self, source):
+    def __init__(self, source, memory_limit: int | None = None):
         self.source = source
+        self.memory_limit = memory_limit
         self.decoder = None
         self.finished = False
 
@@ -132,7 +133,7 @@ class _XZReader(io.RawIOBase):
                     if magic.startswith(data):
                         raise EOFError("incomplete XZ stream header")
                     raise lzma.LZMAError("invalid XZ stream header")
-                self.decoder = lzma.LZMADecompressor(format=lzma.FORMAT_XZ)
+                self.decoder = lzma.LZMADecompressor(format=lzma.FORMAT_XZ, memlimit=self.memory_limit)
             elif self.decoder.needs_input:
                 data = self.source.read(65536)
                 if not data:
@@ -147,7 +148,7 @@ class _XZReader(io.RawIOBase):
 
 
 @contextmanager
-def _open_dimacs(path: Path, max_source_bytes: int, max_dimacs_bytes: int):
+def _open_dimacs(path: Path, max_source_bytes: int, max_dimacs_bytes: int, *, xz_memory_limit: int | None = None):
     with path.open("rb") as stream:
         suffix = path.suffix.lower()
         if suffix in (".gz", ".xz"):
@@ -155,7 +156,7 @@ def _open_dimacs(path: Path, max_source_bytes: int, max_dimacs_bytes: int):
             if suffix == ".gz":
                 decoder, compression = gzip.GzipFile(fileobj=source, mode="rb"), "gzip"
             else:
-                decoder, compression = io.BufferedReader(_XZReader(source)), "xz"
+                decoder, compression = io.BufferedReader(_XZReader(source, xz_memory_limit)), "xz"
             with decoder as decoded:
                 yield _BoundedReader(decoded, max_dimacs_bytes), compression, source
         else:
@@ -200,6 +201,15 @@ def admit_cnf(
     source = Path(path).resolve(strict=True)
     if not source.is_file():
         raise ValueError("CNF source must be a regular file")
+    streams = _open_dimacs(source, max_source_bytes, max_dimacs_bytes)
+    return _parse_dimacs(source.name, streams, max_variable_bitmap_bytes)
+
+
+def _parse_dimacs(
+    source_name: str,
+    streams: AbstractContextManager[tuple[_BoundedReader, str, _BoundedReader]],
+    max_variable_bitmap_bytes: int = DEFAULT_MAX_VARIABLE_BITMAP_BYTES,
+) -> CNFAdmission:
     semantic = hashlib.sha256()
 
     header_seen = False
@@ -259,7 +269,7 @@ def admit_cnf(
         current = []
 
     line_number = 0
-    with _open_dimacs(source, max_source_bytes, max_dimacs_bytes) as (reader, compression, source_reader):
+    with streams as (reader, compression, source_reader):
         while True:
             raw_line = reader.readline()
             if not raw_line:
@@ -363,7 +373,7 @@ def admit_cnf(
 
     return CNFAdmission(
         schema="spectra.general_cnf_admission.v1",
-        source_name=source.name,
+        source_name=source_name,
         compression=compression,
         source_bytes=source_reader.count,
         dimacs_bytes=reader.count,
