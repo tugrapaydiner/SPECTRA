@@ -1047,6 +1047,19 @@ def test_weighted_repair_checks_each_original_assignment(runtime):
         runtime._find_repair_model(1, ((-2147483648,),), 4_000)
 
 
+def test_repair_solves_paired_triples_within_budget(runtime):
+    rng = random.Random(2)
+    nvars, rows = 256, []
+    while len(rows) < 5 * nvars:
+        row = tuple(v * rng.choice((-1, 1)) for v in rng.sample(range(1, nvars + 1), 3))
+        if len({(v > 0) == bool(abs(v) % 2) for v in row}) == 2:  # Plant the alternating assignment.
+            rows.extend((row, tuple(-v for v in row)))
+    model, work = runtime._find_repair_model(nvars, tuple(rows), 100_000)
+    assert model is not None and len(model) == nvars
+    assert all(any(model[abs(v) - 1] == (v > 0) for v in row) for row in rows)
+    assert 0 < work <= 100_000
+
+
 @pytest.mark.skipif(os.name != "posix", reason="GCC/Clang sanitizer contract")
 @pytest.mark.parametrize("sanitizer", ("undefined", "address,undefined"))
 def test_native_sanitizer_builds_execute_checked_unsat(tmp_path, sanitizer):
@@ -1065,6 +1078,7 @@ from spectra.sat.native_cdcl import (
 )
 from tests.sat.test_native_cdcl import (
     test_domain_model_handles_all_64_group_values,
+    test_repair_solves_paired_triples_within_budget,
     test_weighted_repair_checks_each_original_assignment,
     test_native_drup_follows_connected_implication_chains,
     test_native_drup_rejects_invalid_addition_after_watch_table_growth,
@@ -1077,6 +1091,7 @@ from tests.sat.test_native_cdcl import (
 from tests.sat.test_native_binary_core import _check_raw_native_limits
 runtime = NativeCDCLRuntime(sys.argv[1])
 test_domain_model_handles_all_64_group_values(runtime)
+test_repair_solves_paired_triples_within_budget(runtime)
 test_weighted_repair_checks_each_original_assignment(runtime)
 clauses = tuple(tuple(v if b else -v for v, b in enumerate(bits, 1)) for bits in product((False, True), repeat=5))
 for solve, verify in ((solve_general_native, verify_native_result),

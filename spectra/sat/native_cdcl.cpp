@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <array>
 #include <bitset>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -1455,6 +1456,7 @@ class ShortClauseRepair {
   std::vector<std::uint8_t> bits, best_bits;
   std::vector<std::uint64_t> last_move;
   std::size_t literal_slots = 0;
+  bool only_paired_triples = true;
 
   bool spend(std::uint64_t amount) {
     if (amount > limit - work) return false;
@@ -1504,6 +1506,7 @@ class ShortClauseRepair {
       // A triple and its complement require at least one true and one false literal.
       const bool paired = key[2] && unique.count(Key{-key[0], -key[1], -key[2]});
       if (paired && key[0] < 0) continue;
+      if (!paired) only_paired_triples = false;
       RepairFactor factor;
       factor.not_all_equal = paired;
       for (int k = 0; k < 3 && key[k]; ++k) {
@@ -1575,6 +1578,50 @@ class ShortClauseRepair {
     return v;
   }
 
+  bool walk_paired_triples() {
+    random_state = UINT64_C(1588671489029392919);
+    if (!reset(false)) return false;
+    if (violated.empty()) return true;
+    if (!spend(bits.size() + factors.size())) return false;
+    // Flipping the lone bit of a satisfied not-all-equal triple breaks it.
+    constexpr int lone_bit[] = {-1, 0, 1, 2, 2, 1, 0, -1};
+    std::vector<int> breaks(bits.size());
+    for (const auto &f : factors) {
+      const int k = lone_bit[f.mask];
+      if (k >= 0) ++breaks[f.vars[k]];
+    }
+    std::size_t max_degree = 0;
+    for (const auto &list : occurrences) max_degree = std::max(max_degree, list.size());
+    if (!spend(max_degree + 1)) return false;
+    std::vector<int> weight(max_degree + 1);
+    for (std::size_t i = 0; i <= max_degree; ++i) {
+      // Fixed-point weights for the break-only polynomial rule (Balint and Schoening, SAT 2012).
+      weight[i] = std::max(1, static_cast<int>((1 << 26) / std::pow(1.0 + i, 2.3) + 0.5));
+    }
+    while (!violated.empty()) {
+      const auto &vars = factors[violated[below(static_cast<int>(violated.size()))]].vars;
+      const int first = weight[breaks[vars[0]]], second = weight[breaks[vars[1]]];
+      const int draw = below(first + second + weight[breaks[vars[2]]]);
+      int v = vars[2];
+      if (draw < first) v = vars[0];
+      else if (draw < first + second) v = vars[1];
+      if (!spend(1 + occurrences[v].size())) return false;
+      bits[v] ^= 1;
+      for (int occurrence : occurrences[v]) {
+        const int id = occurrence / 4;
+        auto &f = factors[id];
+        const int before = lone_bit[f.mask];
+        f.mask ^= 1 << (occurrence % 4);
+        const int after = lone_bit[f.mask];
+        if (before >= 0) --breaks[f.vars[before]];
+        else remove_violated(id);
+        if (after >= 0) ++breaks[f.vars[after]];
+        else add_violated(id);
+      }
+    }
+    return true;
+  }
+
   bool penalize(bool decay) {
     if (!spend(3 * violated.size())) return false;
     for (int id : violated) {
@@ -1601,9 +1648,14 @@ class ShortClauseRepair {
     if (!spend(nvars + literal_count + clause_count) || !prepare(nvars, literals, offsets, clause_count)
         || !reset(false)) return false;
     const std::uint64_t patience = std::max<std::uint64_t>(131072, 192 * (bits.size() - 1));
+    const std::uint64_t warmup_flips = 8 * (bits.size() - 1);
     std::uint64_t flips = 0, last_improvement = 0, restarts = 0, penalties = 0;
     std::size_t best = factors.size() + 1;
     while (!violated.empty()) {
+      if (only_paired_triples && flips == warmup_flips) {
+        if (!walk_paired_triples()) return false;
+        break;
+      }
       if (violated.size() < best) {
         if (!spend(bits.size())) return false;
         best = violated.size();
