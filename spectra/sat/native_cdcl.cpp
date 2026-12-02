@@ -10,6 +10,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <memory_resource>
 #include <new>
 #include <numeric>
 #include <random>
@@ -35,8 +36,19 @@ thread_local std::string last_error;
 constexpr std::uint32_t max_native_variables = 10000000;
 constexpr std::size_t max_native_clauses = std::numeric_limits<int>::max();
 
+struct ClauseLiterals {
+  const int *data = nullptr;
+  std::size_t count = 0;
+
+  const int *begin() const { return data; }
+  const int *end() const { return count ? data + count : data; }
+  std::size_t size() const { return count; }
+  bool empty() const { return count == 0; }
+  int operator[](std::size_t index) const { return data[index]; }
+};
+
 struct Clause {
-  std::vector<int> lits;
+  ClauseLiterals lits;
   int watch0 = 0;
   int watch1 = 0;
   bool learned = false;
@@ -198,6 +210,7 @@ std::vector<ParityStep> plan_parity_proof(std::vector<ParityEquation> live,
 
 struct Solver {
   int nvars;
+  std::pmr::monotonic_buffer_resource owned_literals;  // Shared lifetime for normalized and learned rows.
   std::vector<Clause> clauses;
   std::vector<std::vector<int>> watches;
   // Keep the watched literals together so satisfied clauses need no clause load.
@@ -224,6 +237,9 @@ struct Solver {
   // deletion. Retain proof order without duplicating each learned clause; -1
   // records the final empty clause.
   std::vector<int> proof_clause_ids;
+
+  Solver(const Solver &) = delete;
+  Solver &operator=(const Solver &) = delete;
 
   explicit Solver(int variables)
       : nvars(variables), watches(static_cast<std::size_t>(2 * variables)),
@@ -290,7 +306,19 @@ struct Solver {
     return row;
   }
 
-  int add_clause(std::vector<int> row, bool learned, int lbd = 0) {
+  ClauseLiterals own(const std::vector<int> &row) {
+    if (row.empty()) return {};
+    std::pmr::polymorphic_allocator<int> allocator(&owned_literals);
+    int *stored = allocator.allocate(row.size());
+    std::uninitialized_copy(row.begin(), row.end(), stored);
+    return {stored, row.size()};
+  }
+
+  int add_clause(const std::vector<int> &row, bool learned, int lbd = 0) {
+    return attach_clause(own(row), learned, lbd);
+  }
+
+  int attach_clause(ClauseLiterals row, bool learned, int lbd = 0) {
     if (row.empty()) {
       if (learned) proof_clause_ids.push_back(-1);
       root_conflict = true;
@@ -300,7 +328,7 @@ struct Solver {
       throw std::invalid_argument("too many clauses");
     }
     Clause clause;
-    clause.lits = std::move(row);
+    clause.lits = row;
     clause.learned = learned;
     clause.lbd = lbd;
     clause.watch0 = 0;
@@ -325,10 +353,16 @@ struct Solver {
     return id;
   }
 
-  void add_initial(const int *begin, const int *end) {
-    bool tautology = false;
-    std::vector<int> row = normalize_clause(begin, end, nvars, tautology);
-    if (tautology) return;
+  void add_initial(const int *begin, const int *end, bool borrow_validated_input = false) {
+    ClauseLiterals row{begin, static_cast<std::size_t>(end - begin)};
+    if (!borrow_validated_input || std::adjacent_find(begin, end, [](int a, int b) {
+          return variable(a) >= variable(b);
+        }) != end) {
+      bool tautology = false;
+      auto normalized = normalize_clause(begin, end, nvars, tautology);
+      if (tautology) return;
+      row = own(normalized);
+    }
     const std::size_t width = row.size();
     const std::uint64_t weight =
         std::uint64_t{1} << std::max(0, 16 - std::min(static_cast<int>(width), 16));
@@ -342,7 +376,7 @@ struct Solver {
       phases[static_cast<std::size_t>(var)] =
           polarity_bias[static_cast<std::size_t>(var)] >= 0 ? 1 : -1;
     }
-    const int id = add_clause(std::move(row), false);
+    const int id = attach_clause(row, false);
     if (id >= 0 && clauses[static_cast<std::size_t>(id)].lits.size() == 1) {
       if (!enqueue(clauses[static_cast<std::size_t>(id)].lits[0], id)) {
         root_conflict = true;
@@ -1002,7 +1036,8 @@ SPECTRA_EXPORT int spectra_g_native_solve(
     for (std::size_t clause = 0; clause < clause_count && !solver.root_conflict; ++clause) {
       const std::uint64_t begin = offsets[clause];
       const std::uint64_t end = offsets[clause + 1];
-      solver.add_initial(input + begin, input + end);
+      // The validated input stays alive through search and proof serialization.
+      solver.add_initial(input + begin, input + end, true);
     }
     if (!solver.root_conflict) {
       solver.assign_pure_literals();

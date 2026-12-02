@@ -495,6 +495,30 @@ def all_blocking_clauses(nvars):
     )
 
 
+@pytest.mark.parametrize("expected", (10, 20))
+def test_mixed_order_input_survives_native_search_and_proof_encoding(runtime, expected):
+    from spectra.sat.native_cdcl import _pack_canonical
+
+    ordered = all_blocking_clauses(6)
+    if expected == 10:
+        ordered = ordered[:-1]
+    mixed = [(1, -1)]
+    for index, row in enumerate(ordered):
+        mixed.append(row if index % 2 else (*reversed(row), row[0]))
+
+    _, literals, offsets = _pack_canonical(tuple(mixed))
+    original = bytes(literals), bytes(offsets)
+    result = runtime._solve_buffers(6, literals, offsets, 10_000, 100_000)
+    assert result == runtime._solve_buffers(6, *_pack_canonical(ordered)[1:], 10_000, 100_000)
+    status, model, proof, stats = result
+    assert (bytes(literals), bytes(offsets)) == original
+    assert status == expected
+    if status == 10:
+        assert model_satisfies(6, tuple(mixed), model)
+    else:
+        assert stats.learned_clauses > 0 and verify_drup_proof(6, tuple(mixed), proof)
+
+
 @pytest.mark.parametrize("one_pass", (False, True))
 def test_direct_native_sat_and_unsat_are_checked_on_original_cnf(runtime, tmp_path, one_pass):
     def inputs(clauses):
