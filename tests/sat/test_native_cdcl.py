@@ -1108,6 +1108,25 @@ def test_repair_solves_paired_triples_within_budget(runtime):
     assert 0 < work <= 100_000
 
 
+@pytest.mark.parametrize("seed,with_pairs", [(226, False), (110, True)])
+def test_repair_solves_ordinary_and_mixed_triples(runtime, seed, with_pairs):
+    rng = random.Random(seed)
+    nvars, rows = 36, []
+    for _ in range(5 * nvars):
+        while True:
+            row = tuple(v * rng.choice((-1, 1)) for v in rng.sample(range(1, nvars + 1), 3))
+            values = {(lit > 0) == bool(abs(lit) % 2) for lit in row}
+            if True in values:  # Plant the alternating assignment.
+                break
+        rows.append(row)
+        if with_pairs and len(values) == 2 and rng.randrange(4) == 0:
+            rows.append(tuple(-lit for lit in row))
+    model, work = runtime._find_repair_model(nvars, tuple(rows), 20_000)
+    assert model is not None and len(model) == nvars
+    assert all(any(model[abs(lit) - 1] == (lit > 0) for lit in row) for row in rows)
+    assert 0 < work <= 20_000
+
+
 @pytest.mark.skipif(os.name != "posix", reason="GCC/Clang sanitizer contract")
 @pytest.mark.parametrize("sanitizer", ("undefined", "address,undefined"))
 def test_native_sanitizer_builds_execute_checked_unsat(tmp_path, sanitizer):

@@ -1641,6 +1641,15 @@ struct RepairFactor {
   bool not_all_equal = false;
 
   bool violated(int state) const { return state == 0 || (not_all_equal && state == 7); }
+
+  int break_index(int state) const {
+    // A sole true literal can break either factor. A sole false literal can also break a paired triple.
+    static constexpr int index[2][8] = {
+      {-1, 0, 1, -1, 2, -1, -1, -1},
+      {-1, 0, 1,  2, 2,  1,  0, -1}
+    };
+    return index[not_all_equal][state];
+  }
 };
 
 class ShortClauseRepair {
@@ -1653,7 +1662,7 @@ class ShortClauseRepair {
   std::vector<std::uint8_t> bits, best_bits;
   std::vector<std::uint64_t> last_move;
   std::size_t literal_slots = 0;
-  bool only_paired_triples = true;
+  bool only_triples = true;
 
   bool spend(std::uint64_t amount) {
     if (amount > limit - work) return false;
@@ -1703,7 +1712,7 @@ class ShortClauseRepair {
       // A triple and its complement require at least one true and one false literal.
       const bool paired = key[2] && unique.count(Key{-key[0], -key[1], -key[2]});
       if (paired && key[0] < 0) continue;
-      if (!paired) only_paired_triples = false;
+      if (!key[2]) only_triples = false;
       RepairFactor factor;
       factor.not_all_equal = paired;
       for (int k = 0; k < 3 && key[k]; ++k) {
@@ -1729,9 +1738,7 @@ class ShortClauseRepair {
       for (int k = 0; k < f.width; ++k) gain[f.vars[k]] += weight;
       return;
     }
-    constexpr int sole_bit[] = {-1, 0, 1, -1, 2, -1, -1, -1};
-    int critical = sole_bit[mask];
-    if (critical < 0 && f.not_all_equal) critical = sole_bit[mask ^ 7];
+    const int critical = f.break_index(mask);
     if (critical >= 0) gain[f.vars[critical]] -= weight;
   }
 
@@ -1775,16 +1782,14 @@ class ShortClauseRepair {
     return v;
   }
 
-  bool walk_paired_triples() {
+  bool walk_triples() {
     random_state = UINT64_C(1588671489029392919);
     if (!reset(false)) return false;
     if (violated.empty()) return true;
     if (!spend(bits.size() + factors.size())) return false;
-    // Flipping the lone bit of a satisfied not-all-equal triple breaks it.
-    constexpr int lone_bit[] = {-1, 0, 1, 2, 2, 1, 0, -1};
     std::vector<int> breaks(bits.size());
     for (const auto &f : factors) {
-      const int k = lone_bit[f.mask];
+      const int k = f.break_index(f.mask);
       if (k >= 0) ++breaks[f.vars[k]];
     }
     std::size_t max_degree = 0;
@@ -1807,13 +1812,14 @@ class ShortClauseRepair {
       for (int occurrence : occurrences[v]) {
         const int id = occurrence / 4;
         auto &f = factors[id];
-        const int before = lone_bit[f.mask];
+        const int old = f.mask;
+        const int before = f.break_index(old);
         f.mask ^= 1 << (occurrence % 4);
-        const int after = lone_bit[f.mask];
+        const int after = f.break_index(f.mask);
         if (before >= 0) --breaks[f.vars[before]];
-        else remove_violated(id);
+        else if (f.violated(old)) remove_violated(id);
         if (after >= 0) ++breaks[f.vars[after]];
-        else add_violated(id);
+        else if (f.violated(f.mask)) add_violated(id);
       }
     }
     return true;
@@ -1849,8 +1855,8 @@ class ShortClauseRepair {
     std::uint64_t flips = 0, last_improvement = 0, restarts = 0, penalties = 0;
     std::size_t best = factors.size() + 1;
     while (!violated.empty()) {
-      if (only_paired_triples && flips == warmup_flips) {
-        if (!walk_paired_triples()) return false;
+      if (only_triples && flips == warmup_flips) {
+        if (!walk_triples()) return false;
         break;
       }
       if (violated.size() < best) {
