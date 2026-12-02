@@ -455,6 +455,31 @@ def test_pigeonhole_worker_requires_a_complete_bounded_certificate(tmp_path, cap
     assert not proof.exists()
 
 
+def test_pigeonhole_worker_checks_direct_choices(tmp_path):
+    from itertools import combinations
+    import subprocess
+    from benchmarks.sat.pigeonhole import write_pigeonhole_proof
+    from spectra.sat.drat import write_dimacs
+
+    choices = [(2, -5, 1), (-9, 7, 4), (3, 10, -8), (12, -6, 11)]
+    covers = [row[i % 3:] + row[:i % 3] for i, row in enumerate(choices)]
+    exclusions = [(-a, -b) for left, right in combinations(choices, 2) for a, b in zip(left, right)]
+    source, proof = tmp_path / "input.cnf", tmp_path / "proof.lrat"
+    # The fourth row can reuse the third row's last choice when that exclusion is absent.
+    within_row = (-choices[0][0], -choices[0][1])
+    write_dimacs(source, 12, [*covers, *exclusions[:-1], within_row])
+    assert not write_pigeonhole_proof(source, proof, 1 << 20) and not proof.exists()
+    source = write_dimacs(tmp_path / "complete.cnf", 12, [*covers, *exclusions])
+    assert write_pigeonhole_proof(source, proof, 1 << 20)
+    checker = os.environ.get("LRAT_CHECK")
+    if not checker and os.environ.get("DRAT_TRIM"):
+        drat = Path(os.environ["DRAT_TRIM"])
+        checker = drat.with_name("lrat-check" + drat.suffix)
+    if checker and Path(checker).is_file():
+        checked = subprocess.run([checker, str(source), str(proof)], capture_output=True, text=True, timeout=10)
+        assert checked.returncode == 0 and "c VERIFIED" in checked.stdout.splitlines()
+
+
 def test_pigeonhole_campaign_replays_a_signed_binary_encoding(tmp_path):
     from itertools import combinations
     from spectra.sat.drat import write_dimacs

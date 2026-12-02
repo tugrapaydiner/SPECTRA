@@ -1175,7 +1175,7 @@ def main(argv: list[str] | None = None) -> int:
                         help="certificate literal cap with --binary-library or --lrat")
     native.add_argument("--max-proof-bytes", type=int, default=1_073_741_824,
                         help="ASCII certificate byte cap with --binary-library or --lrat")
-    pigeonhole = sub.add_parser("pigeonhole", help="prove binary pigeonhole contradictions with LRAT")
+    pigeonhole = sub.add_parser("pigeonhole", help="prove binary or direct pigeonhole contradictions with LRAT")
     pigeonhole.add_argument("--cnf", type=Path, required=True, help="input CNF, up to 1 MiB decoded")
     pigeonhole.add_argument("--proof", type=Path, required=True, help="new ASCII LRAT proof file")
     pigeonhole.add_argument("--max-proof-bytes", type=int, default=8 << 20,

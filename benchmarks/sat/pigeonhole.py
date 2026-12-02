@@ -1,4 +1,4 @@
-"""Bounded LRAT refutations of binary-encoded pigeonhole subformulas."""
+"""Bounded LRAT refutations of binary and direct pigeonhole encodings."""
 from __future__ import annotations
 
 from collections import defaultdict
@@ -85,6 +85,53 @@ def _find_core(nvars, clauses):
     return None
 
 
+def _find_direct_core(admitted):
+    receipt = admitted.receipt
+    if (admitted.nvars > 4096 or not 4 <= receipt.long_clauses <= 1024
+            or not 18 <= receipt.binary_clauses <= 65_536):
+        return None
+    rows = defaultdict(list)
+    conflicts = defaultdict(dict)
+    for number, clause in enumerate(admitted.clauses, 1):
+        if len(clause) == 2:
+            a, b = -clause[0], -clause[1]
+            conflicts[a][b] = conflicts[b][a] = number
+        elif 3 <= len(clause) <= 16 and len(set(map(abs, clause))) == len(clause):
+            rows[len(clause)].append((number, clause))
+
+    remaining = 1_000_000
+    for width, choices in rows.items():
+        for index in range(len(choices) - width):
+            cover, anchor = choices[index]
+            cells, covers, used = [anchor], [cover], set(map(abs, anchor))
+            for number, row in choices[index + 1:]:
+                remaining -= width * (width + len(cells))
+                if remaining < 0:
+                    return None
+                if not used.isdisjoint(map(abs, row)):
+                    continue
+                # Align each row with the anchor using original binary exclusions.
+                aligned = []
+                for literal in anchor:
+                    neighbors = conflicts.get(literal, {})
+                    partners = [v for v in row if v in neighbors]
+                    if len(partners) != 1:
+                        break
+                    aligned.append(partners[0])
+                if len(set(aligned)) != width:
+                    continue
+                if any(b not in conflicts[a] for prior in cells[1:] for a, b in zip(prior, aligned)):
+                    continue
+                cells.append(aligned)
+                covers.append(number)
+                used.update(map(abs, row))
+                if len(cells) == width + 1:
+                    mutex = {(p, q, h): conflicts[a][b] for p, q in combinations(range(len(cells)), 2)
+                             for h, (a, b) in enumerate(zip(cells[p], cells[q]))}
+                    return cells, covers, mutex
+    return None
+
+
 def _pattern(bits, value):
     return [v if value & (1 << bit) else -v for bit, v in enumerate(bits)]
 
@@ -125,6 +172,11 @@ def _write_lrat(writer, nvars, clauses, core):
             original = source[tuple(sorted(exclusions[p][h] + exclusions[q][h]))]
             mutex[p, q, h] = add([-a, -b], bit_hints[p][h] + bit_hints[q][h] + [original])
 
+    _reduce_pigeonhole(writer, fresh, cells, covers, mutex)
+
+
+def _reduce_pigeonhole(writer, fresh, cells, covers, mutex):
+    add = writer.add
     while len(cells[0]) > 1:
         last_p, last_h = len(cells) - 1, len(cells[0]) - 1
         next_cells, next_covers, reverse = [], [], []
@@ -173,13 +225,17 @@ def write_admitted_pigeonhole_proof(admitted, proof, max_rows, max_literals, max
     if admitted.receipt.dimacs_bytes > 1 << 20 or not max_bytes or not max_rows:
         return False
     core = _find_core(admitted.nvars, admitted.clauses)
-    if core is None:
+    direct = _find_direct_core(admitted) if core is None else None
+    if core is None and direct is None:
         return False
     with BytesIO() as buffer:
         writer = LRATWriter(buffer, len(admitted.clauses), min(max_rows, 100_000),
                             min(max_literals, 1_000_000), min(max_bytes, 8 << 20))
         try:
-            _write_lrat(writer, admitted.nvars, admitted.clauses, core)
+            if core is None:
+                _reduce_pigeonhole(writer, admitted.nvars, *direct)
+            else:
+                _write_lrat(writer, admitted.nvars, admitted.clauses, core)
         except ProofLimit:
             return False
         with buffer.getbuffer() as view, proof.open("xb") as destination:
