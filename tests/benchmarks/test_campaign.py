@@ -905,23 +905,38 @@ def test_native_worker_checks_finite_domain_models(tmp_path, preprocessed_native
     assert not proof.exists()
 
 
-@pytest.mark.parametrize("work,expected", [(100_000, "weighted-repair"), (1, "native")])
-def test_native_worker_repairs_short_clauses(tmp_path, preprocessed_native_libraries, capsys, work, expected):
+@pytest.mark.parametrize("conflicts,work,expected,status", [
+    (10, 100_000, "native", 10),
+    (0, 100_000, "weighted-repair", 10),
+    (0, 1, "native", 0),
+])
+def test_native_worker_repairs_after_cdcl_budget(
+    tmp_path, preprocessed_native_libraries, capsys, conflicts, work, expected, status,
+):
     from benchmarks.sat.campaign import main
     from spectra.sat.drat import write_dimacs
 
-    rows = [(9,), (4,), (2, -4, 6), (-2, 4, -6), (-9, 2), (4,), (6, 4, -2)]
-    cnf = write_dimacs(tmp_path / "input.cnf", 12, rows)
+    rows = [(4, 5), (-4, -5, -2), (2, -5, -4)]
+    cnf = write_dimacs(tmp_path / "input.cnf", 5, rows)
     proof, stats = tmp_path / "proof", tmp_path / "stats"
     assert main(["native", "--lrat", "--library", str(preprocessed_native_libraries[0]),
                  "--cnf", str(cnf), "--proof", str(proof), "--stats", str(stats),
-                 "--max-repair-work", str(work)]) == 10
-    witness = tmp_path / "answer"
-    witness.write_text(capsys.readouterr().out)
-    check_model(cnf, witness, tmp_path / "complete.model")
-    assert json.loads(capsys.readouterr().out)["checked_clauses"] == len(rows)
+                 "--max-conflicts", str(conflicts), "--max-repair-work", str(work)]) == status
+    output = capsys.readouterr().out
+    if status == 10:
+        witness = tmp_path / "answer"
+        witness.write_text(output)
+        check_model(cnf, witness, tmp_path / "complete.model")
+        assert json.loads(capsys.readouterr().out)["checked_clauses"] == len(rows)
+    else:
+        assert output.strip() == "s UNKNOWN"
     receipt = json.loads(stats.read_text())
-    assert receipt["strategy"] == expected and 0 <= receipt["repair_work"] <= work
+    assert receipt["strategy"] == expected
+    assert receipt["stats"]["conflicts"] > 0
+    if conflicts:
+        assert "repair_work" not in receipt
+    else:
+        assert 0 <= receipt["repair_work"] <= work
     assert not proof.exists()
 
 

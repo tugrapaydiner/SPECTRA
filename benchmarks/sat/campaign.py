@@ -594,24 +594,18 @@ def native_worker(args: argparse.Namespace) -> int:
         strategy, structural_status = _structural_lrat(admitted, args.proof, limits)
         structural_seconds = time.perf_counter() - structural_started
     candidate, search_stats = None, {}
-    model_seconds = 0.0
-    for label, name, budget in (("domain", "finite-domain", domain_budget),
-                                ("repair", "weighted-repair", repair_budget)):
-        if structural_status is not None or not budget:
-            continue
-        search = runtime._find_domain_model if label == "domain" else runtime._find_repair_model
+    if structural_status is None and domain_budget:
         search_started = time.perf_counter()
-        candidate, work = search(admitted.nvars, admitted.clauses, budget)
-        elapsed = time.perf_counter() - search_started
-        model_seconds += elapsed
-        search_stats.update({f"{label}_work": work, f"max_{label}_work": budget, f"{label}_seconds": elapsed})
+        candidate, work = runtime._find_domain_model(admitted.nvars, admitted.clauses, domain_budget)
+        search_stats.update(domain_work=work, max_domain_work=domain_budget,
+                            domain_seconds=time.perf_counter() - search_started)
         if candidate is not None:
-            strategy, structural_status = name, 10
+            strategy, structural_status = "finite-domain", 10
             search_stats["strategy"] = strategy
     if structural_status is not None:
         status, model, proof = structural_status, candidate if candidate is not None else (), None
         stats = NativeStats(0, 0, 0, 0, 0, 0, 0, 0)
-        native_elapsed = model_seconds
+        native_elapsed = search_stats.get("domain_seconds", 0.0)
         metadata = {"backend_called": False, "proof_generation_included_in_solve": False}
         if status == 0:
             metadata["proof_budget_reason"] = "LRAT certificate limit"
@@ -630,6 +624,15 @@ def native_worker(args: argparse.Namespace) -> int:
     else:
         status, model, proof, stats, metadata = _native_preprocessed_solve(args, admitted, runtime)
         native_elapsed = metadata["native_solve_seconds"]
+    if status in (1, 2) and repair_budget:  # CDCL exhausted its conflict or learned-literal budget.
+        search_started = time.perf_counter()
+        candidate, work = runtime._find_repair_model(admitted.nvars, admitted.clauses, repair_budget)
+        search_stats.update(repair_work=work, max_repair_work=repair_budget,
+                            repair_seconds=time.perf_counter() - search_started)
+        if candidate is not None:
+            strategy = "weighted-repair"
+            status, model, proof = 10, candidate, None
+            search_stats["strategy"] = strategy
     serialization_started = time.perf_counter()
     schema = "spectra.general_campaign_native_stats.v1"
     if lrat:
