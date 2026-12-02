@@ -270,14 +270,19 @@ def test_bounded_read_still_rejects_non_ascii_dimacs(tmp_path, compressed):
 
 
 def test_comments_and_whitespace_do_not_change_semantic_identity(tmp_path):
-    first = write(tmp_path / "a.cnf", "p cnf 2 1\n1 -2 0\n")
-    second = write(
-        tmp_path / "b.cnf",
-        "c comment\n\n  p cnf 2 1\n  1   -2   0\n c final comment\n",
+    canonical = b"p cnf 2 3\n1 -2 0\n0\n2 0\n"
+    first = tmp_path / "a.cnf"
+    first.write_bytes(canonical)
+    second = tmp_path / "b.cnf"
+    second.write_bytes(
+        b"c comment\r\n\n  p cnf 2 3\n  +01\n-2 0\n0   +02   -0\r\n c final comment\n"
     )
+    windows = tmp_path / "windows.cnf"
+    windows.write_bytes(canonical.replace(b" ", b"\t").replace(b"\n", b"\r\n"))
+    assert admit_cnf(windows).semantic_sha256 == hashlib.sha256(canonical).hexdigest()
     a = admit_cnf(first)
     b = admit_cnf(second)
-    assert a.semantic_sha256 == b.semantic_sha256
+    assert a.semantic_sha256 == b.semantic_sha256 == hashlib.sha256(canonical).hexdigest()
     assert a.dimacs_sha256 != b.dimacs_sha256
 
 

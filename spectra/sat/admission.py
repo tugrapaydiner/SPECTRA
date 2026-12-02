@@ -16,12 +16,14 @@ import io
 import json
 import lzma
 from pathlib import Path
+import re
 import sys
 from typing import BinaryIO, Iterable
 
 DEFAULT_MAX_SOURCE_BYTES = 2 * 1024 * 1024 * 1024
 DEFAULT_MAX_DIMACS_BYTES = 8 * 1024 * 1024 * 1024
 DEFAULT_MAX_VARIABLE_BITMAP_BYTES = 512 * 1024 * 1024
+_DECIMAL_CLAUSE_LINE = re.compile(rb"[ \t]*(?:-?[1-9][0-9]*[ \t]+)*0[ \t]*(?:\r?\n)?")
 
 
 @dataclass(frozen=True)
@@ -213,7 +215,7 @@ def admit_cnf(
     duplicate_clauses = tautological_clauses = 0
     horn_clauses = dual_horn_clauses = 0
 
-    def finish_clause(line_number: int) -> None:
+    def finish_clause(line_number: int, canonical_line: bytes | None) -> None:
         nonlocal clauses_seen, literal_occurrences
         nonlocal empty_clauses, unit_clauses, binary_clauses, long_clauses
         nonlocal maximum_clause_length, duplicate_clauses, tautological_clauses
@@ -247,10 +249,13 @@ def admit_cnf(
         if sum(literal < 0 for literal in current) <= 1:
             dual_horn_clauses += 1
 
-        semantic.update(b" ".join(str(value).encode("ascii") for value in current))
-        if current:
-            semantic.update(b" ")
-        semantic.update(b"0\n")
+        if canonical_line is not None:
+            semantic.update(canonical_line)
+        else:
+            semantic.update(b" ".join(str(value).encode("ascii") for value in current))
+            if current:
+                semantic.update(b" ")
+            semantic.update(b"0\n")
         current = []
 
     line_number = 0
@@ -308,10 +313,18 @@ def admit_cnf(
             if not header_seen:
                 raise ValueError(f"line {line_number}: clause data precedes header")
 
-            for token in stripped.encode("ascii").split():
-                value = _parse_int(token, line_number=line_number)
+            # On short, complete decimal rows the original tokens can be hashed after normalizing whitespace.
+            if not current and len(raw_line) <= 512 and _DECIMAL_CLAUSE_LINE.fullmatch(raw_line):
+                tokens = raw_line.split()
+                canonical_line = b" ".join(tokens) + b"\n"
+                values = map(int, tokens)
+            else:
+                canonical_line = None
+                values = (_parse_int(token, line_number=line_number)
+                          for token in stripped.encode("ascii").split())
+            for value in values:
                 if value == 0:
-                    finish_clause(line_number)
+                    finish_clause(line_number, canonical_line)
                     continue
                 variable = abs(value)
                 if variable > declared_variables:
