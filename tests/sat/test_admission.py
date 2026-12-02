@@ -54,6 +54,19 @@ p cnf 5 6
     assert len(first.semantic_sha256) == 64
 
 
+def test_clause_polarity_counts_repeated_literals_and_resets_at_each_terminator(tmp_path):
+    source = tmp_path / "signs.cnf"
+    source.write_bytes(
+        b"p cnf 3 7\n0 1\n1 0 -2 -2 0\n"
+        b"1 -1 0\n2 3 -2 -3 0\n-3\n0\n+1 +2 -3 0\n"
+    )
+    receipt = admit_cnf(source)
+    assert receipt.horn_clauses == 4
+    assert receipt.dual_horn_clauses == 5
+    assert receipt.clauses_with_duplicate_literals == 2
+    assert receipt.tautological_clauses == 2
+
+
 def test_clauses_can_span_lines_and_gzip_has_separate_source_identity(tmp_path):
     plain = write(tmp_path / "binary.cnf", "p cnf 3 2\n1\n-2 0\n3 0\n")
     zipped = tmp_path / "binary.cnf.gz"

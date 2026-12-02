@@ -216,6 +216,7 @@ def _parse_dimacs(
     declared_variables = declared_clauses = 0
     clauses_seen = 0
     current: list[int] = []
+    positive_literals = 0
     used_bitmap = bytearray()
     used_variables = 0
 
@@ -229,7 +230,7 @@ def _parse_dimacs(
         nonlocal clauses_seen, literal_occurrences
         nonlocal empty_clauses, unit_clauses, binary_clauses, long_clauses
         nonlocal maximum_clause_length, duplicate_clauses, tautological_clauses
-        nonlocal horn_clauses, dual_horn_clauses, current
+        nonlocal horn_clauses, dual_horn_clauses, current, positive_literals
 
         clauses_seen += 1
         if clauses_seen > declared_clauses:
@@ -252,11 +253,11 @@ def _parse_dimacs(
         unique = set(current)
         if len(unique) != length:
             duplicate_clauses += 1
-        if any(-literal in unique for literal in unique):
+        if 0 < positive_literals < length and any(-literal in unique for literal in unique):
             tautological_clauses += 1
-        if sum(literal > 0 for literal in current) <= 1:
+        if positive_literals <= 1:
             horn_clauses += 1
-        if sum(literal < 0 for literal in current) <= 1:
+        if length - positive_literals <= 1:
             dual_horn_clauses += 1
 
         if canonical_line is not None:
@@ -267,6 +268,7 @@ def _parse_dimacs(
                 semantic.update(b" ")
             semantic.update(b"0\n")
         current = []
+        positive_literals = 0
 
     line_number = 0
     with streams as (reader, compression, source_reader):
@@ -348,6 +350,7 @@ def _parse_dimacs(
                     used_bitmap[byte_index] |= bit
                     used_variables += 1
                 current.append(value)
+                positive_literals += value > 0
 
     if not header_seen:
         raise ValueError("missing DIMACS header")
