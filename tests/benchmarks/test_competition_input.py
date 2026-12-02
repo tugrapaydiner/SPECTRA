@@ -34,6 +34,20 @@ def test_plain_gzip_and_xz_replay_the_same_admitted_formula(tmp_path):
     assert len({row.receipt.source_sha256 for row in rows}) == 3
 
 
+def test_dense_replay_shares_repeated_signed_literals(tmp_path):
+    pattern = tuple((value, -value) for value in range(1, 513))
+    clauses = pattern * 32
+    path = tmp_path / "dense.cnf"
+    with path.open("w", encoding="ascii", newline="\n") as stream:
+        stream.write(f"p cnf 512 {len(clauses)}\n")
+        for a, b in clauses:
+            stream.write(f"{a} {b} 0\n")
+
+    admitted = admit_and_load_cnf(path)
+    assert admitted.clauses == clauses
+    assert len({id(value) for row in admitted.clauses for value in row}) <= 2 * 512
+
+
 @pytest.mark.parametrize("padding", [0, 4, 65540])
 def test_xz_admission_and_replay_without_temporary_storage(tmp_path, monkeypatch, padding):
     from spectra.sat.admission import admit_cnf

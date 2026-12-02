@@ -54,6 +54,7 @@ def _replay_clauses(path: Path, receipt: CNFAdmission,
                     max_source_bytes: int = DEFAULT_MAX_SOURCE_BYTES) -> tuple[Clause, ...]:
     clauses: list[Clause] = []
     current: list[int] = []
+    shared_literals = None
     header_seen = False
     declared_variables = declared_clauses = 0
     semantic = hashlib.sha256()
@@ -99,6 +100,11 @@ def _replay_clauses(path: Path, receipt: CNFAdmission,
                 semantic.update(
                     f"p cnf {declared_variables} {declared_clauses}\n".encode("ascii")
                 )
+                if (0 < declared_variables <= 131_072
+                        and declared_variables <= 2 * receipt.used_variables
+                        and receipt.literal_occurrences >= max(32_768, 8 * declared_variables)):
+                    # A dense signed lookup shares repeated integer objects across clause tuples.
+                    shared_literals = list(range(-declared_variables, declared_variables + 1))
                 header_seen = True
                 continue
             if not header_seen:
@@ -122,6 +128,8 @@ def _replay_clauses(path: Path, receipt: CNFAdmission,
                         raise ValueError(
                             f"line {line_number}: literal exceeds declared variables"
                         )
+                    if shared_literals is not None:
+                        literal = shared_literals[literal + declared_variables]
                     current.append(literal)
                     continue
                 row = tuple(current)
