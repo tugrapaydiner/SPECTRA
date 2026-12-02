@@ -12,6 +12,7 @@
 #include <memory>
 #include <new>
 #include <numeric>
+#include <random>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -1218,6 +1219,10 @@ struct DomainEdge {
 };
 
 class DomainSearch {
+  static constexpr int max_choices = 512, max_columns = 256;
+  using Choices = std::bitset<max_choices>;
+  using Columns = std::bitset<max_columns>;
+
   const std::uint64_t limit;
   bool exhausted = false;
   std::vector<Domain> domains;
@@ -1319,6 +1324,74 @@ class DomainSearch {
     return false;
   }
 
+  bool find_overlapping_cover(const std::vector<Choices> &columns, const std::vector<Columns> &covers,
+                              std::vector<Choices> &exclusions, const Choices &available,
+                              const Columns &required, Choices &selected) {
+    const int nvars = static_cast<int>(covers.size());
+    const auto column_count = columns.size();
+    constexpr unsigned mask_words = (max_columns + 63) / 64;
+    if (exhausted || !spend(nvars * (nvars + 8 * mask_words))) return false;
+    for (int v = 0; v < nvars; ++v) {
+      exclusions[v].set(v);
+      exclusions[v] &= available;
+    }
+
+    std::minstd_rand random(1);
+    std::vector<int> group(nvars, -1), chosen;
+    std::size_t capacity = 0;
+    for (int v = 0; v < nvars; ++v) {
+      if (!available.test(v) || group[v] >= 0) continue;
+      int pick = v, members = 0;
+      std::size_t widest = 0;
+      for (int w = 0; w < nvars; ++w) {
+        if (!exclusions[v].test(w)) continue;
+        if (exclusions[w] != exclusions[v]) return false;
+        group[w] = static_cast<int>(chosen.size());
+        widest = std::max(widest, covers[w].count());
+        ++members;
+        if (random() % members == 0) pick = w;
+      }
+      chosen.push_back(pick);
+      capacity += widest;
+    }
+    if (capacity <= column_count) return false;  // Any cover would already be exact.
+
+    for (int step = 0; step < 4096; ++step) {
+      if (!spend(column_count + mask_words * (4 * chosen.size() + 8 * nvars))) return false;
+      Columns seen, multiple;
+      for (int v : chosen) {
+        multiple |= seen & covers[v];
+        seen |= covers[v];
+      }
+      const Columns missing = required & ~seen;
+      if (missing.none()) {
+        for (int v : chosen) selected.set(v);
+        return true;
+      }
+      std::size_t c = random() % column_count;
+      while (!missing.test(c)) c = (c + 1) % column_count;
+      const auto unique = seen & ~multiple;
+      const bool perturb = random() % 10 == 0;
+      int pick = -1, best = -max_columns - 1, ties = 0;
+      for (int v = 0; v < nvars; ++v) {
+        if (!columns[c].test(v) || group[v] < 0) continue;
+        const auto &old = covers[chosen[group[v]]];
+        const int gain = perturb ? 0 : static_cast<int>((missing & covers[v]).count()) -
+                                        static_cast<int>((unique & old & ~covers[v]).count());
+        if (gain > best) {
+          best = gain;
+          pick = v;
+          ties = 1;
+        } else if (gain == best && random() % ++ties == 0) {
+          pick = v;
+        }
+      }
+      if (pick < 0) return false;
+      chosen[group[pick]] = pick;
+    }
+    return false;
+  }
+
  public:
   std::uint64_t work = 0;
   explicit DomainSearch(std::uint64_t budget) : limit(budget) {}
@@ -1412,9 +1485,6 @@ class DomainSearch {
 
   bool find_cover(int nvars, const std::int32_t *literals, std::size_t literal_count,
                   const std::uint64_t *offsets, std::size_t clause_count, std::uint8_t *model) {
-    constexpr int max_choices = 512, max_columns = 256;
-    using Choices = std::bitset<max_choices>;
-    using Columns = std::bitset<max_columns>;
     if (exhausted || nvars > max_choices || clause_count > 4096 || !spend(clause_count)) return false;
     std::size_t column_count = 0;
     for (std::size_t c = 0; c < clause_count; ++c) {
@@ -1426,7 +1496,7 @@ class DomainSearch {
     constexpr unsigned words = (max_choices + 63) / 64;
     if (!spend(literal_count * (words + 1) + nvars)) return false;
 
-    std::vector<Choices> columns, incompatible(nvars);
+    std::vector<Choices> columns, incompatible(nvars), exclusions(nvars);
     std::vector<Columns> covers(nvars);
     std::vector<int> polarity(nvars);
     Choices available;
@@ -1456,6 +1526,8 @@ class DomainSearch {
       if (a == b) available.reset(a);
       incompatible[a].set(b);
       incompatible[b].set(a);
+      exclusions[a].set(b);
+      exclusions[b].set(a);
     }
 
     // Algorithm X tries exactly one choice per long clause, starting with the fewest options.
@@ -1487,7 +1559,9 @@ class DomainSearch {
       }
       return false;
     };
-    if (!visit(visit, available, required) || !spend(literal_count + clause_count)) return false;
+    if (!visit(visit, available, required) &&
+        !find_overlapping_cover(columns, covers, exclusions, available, required, selected)) return false;
+    if (!spend(literal_count + clause_count)) return false;
     for (int v = 0; v < nvars; ++v)
       model[v] = polarity[v] && (selected.test(v) == (polarity[v] > 0));
     for (std::size_t c = 0; c < clause_count; ++c) {

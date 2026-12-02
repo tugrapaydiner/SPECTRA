@@ -1045,6 +1045,17 @@ def test_domain_model_finds_a_signed_matching_within_budget(runtime):
     assert 0 < work <= 10_000
 
 
+def test_domain_model_can_cover_a_clause_more_than_once(runtime):
+    signed = (1, -2, 3, -4, 5, -6)
+    clauses = tuple(combinations(signed, 4)) + ((-1, 2), (-3, 4), (-5, 6))
+    assert runtime._find_domain_model(7, clauses, 1)[0] is None
+
+    model, work = runtime._find_domain_model(7, clauses, 100_000)
+    assert model is not None and not model[-1]
+    assert all(any(model[abs(v) - 1] == (v > 0) for v in row) for row in clauses)
+    assert 0 < work <= 100_000
+
+
 def test_weighted_repair_checks_each_original_assignment(runtime):
     from itertools import product
 
