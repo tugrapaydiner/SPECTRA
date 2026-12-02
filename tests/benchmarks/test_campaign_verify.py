@@ -542,6 +542,41 @@ def test_replay_of_an_oversized_failed_proof_needs_an_explicit_bound(tmp_path):
     seal(root)
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows polls checker files for output overruns")
+def test_replay_of_oversized_checker_scratch_keeps_the_failed_verdict(tmp_path, capsys):
+    checker = ("from pathlib import Path; import tempfile; "
+               "Path(tempfile.gettempdir(), 'converted.lrat').write_bytes(b'0\\n' * 530000)")
+    solver = fake_solver("proof", "from pathlib import Path; import sys; "
+                         "Path(sys.argv[2]).write_text('0\\n'); print('s UNSATISFIABLE'); raise SystemExit(20)",
+                         proof_checker={"command": [sys.executable, "-c", checker, "{cnf}", "{proof}"],
+                                        "success_line": "s VERIFIED"})
+    root = make_campaign(tmp_path / "run", [("contradiction", "p cnf 1 2\n1 0\n-1 0\n", "UNSAT")],
+                         [solver], compressed=True, file_limit_mib=1)
+    cell, = cell_records(root)
+    folder = root / cell["directory"]
+    assert cell["status"] == "CHECKER_RESOURCE_FAILURE"
+    assert read_json(folder / "check/process.json")["output_limit_exceeded"]
+    assert (folder / "check/tmp/converted.lrat.xz").is_file()
+    for limits in ({}, {"max_failed_proof_mib": 2}, {"max_failed_checker_scratch_mib": 1}):
+        with pytest.raises(VerificationError, match="excessive uncompressed evidence size"):
+            verify_campaign(root, **limits)
+    capsys.readouterr()
+    assert verifier.main([str(root), "--max-failed-checker-scratch-mib", "2", "--require-all-proofs"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["scores_recomputed"] and result["fresh_answer_checks"]["proofs_rechecked"] == 0
+    assert read_json(root / "summary.json")["standings"][0]["solved"] == 0
+    for filename, key, value in [("check/process.json", "output_limit_exceeded", False),
+                                 ("cell.json", "status", "UNSAT_VERIFIED")]:
+        path = folder / filename
+        original = read_json(path)
+        write_json(path, {**original, key: value})
+        seal(root)
+        with pytest.raises(VerificationError, match="excessive uncompressed evidence size"):
+            verify_campaign(root, max_failed_checker_scratch_mib=2)
+        write_json(path, original)
+    seal(root)
+
+
 def test_compressed_archive_decodes_identities_and_rechecks_complete_model(compressed_base):
     pin = digest(compressed_base / "evidence-sha256.json")
     result = verify_campaign(compressed_base, recheck_models=True, checker_timeout=5, checker_memory_mib=256, checker_output_mib=16)

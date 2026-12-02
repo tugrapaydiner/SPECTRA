@@ -175,7 +175,7 @@ def _decoded_chunks(path: Path, expected_bytes: int):
 class _Archive:
     """Logical files over a checked raw/XZ inventory; never writes evidence."""
     def __init__(self, root: Path, hashes: dict, config: dict, inventory: dict, field: dict,
-                 max_failed_proof_bytes: int):
+                 max_failed_proof_bytes: int, max_failed_checker_scratch_bytes: int):
         self.root, self.hashes, self.storage = root, hashes, {}
         compression = config.get("evidence_compression")
         _require(compression is None or isinstance(compression, dict), "invalid compression configuration")
@@ -226,12 +226,17 @@ class _Archive:
                 size = entry["uncompressed_bytes"]
                 _require(type(size) is int and size >= 65536, "invalid or excessive uncompressed evidence size")
                 if size > limit:
-                    _require(size <= max_failed_proof_bytes and scope.count("/") == 2 and logical == scope + "/proof.drat",
-                             "invalid or excessive uncompressed evidence size")
+                    _require(scope.count("/") == 2, "invalid or excessive uncompressed evidence size")
+                    if logical == scope + "/proof.drat" and size <= max_failed_proof_bytes:
+                        stage, statuses = "solve", ("RESOURCE_FAILURE", "TIMEOUT")
+                    elif logical.startswith(scope + "/check/tmp/") and size <= max_failed_checker_scratch_bytes:
+                        stage, statuses = "check", ("CHECKER_RESOURCE_FAILURE", "CHECKER_TIMEOUT")
+                    else:
+                        raise VerificationError("invalid or excessive uncompressed evidence size")
                     cell = _read_json(root / scope / "cell.json")
-                    solve = _read_json(root / scope / "solve" / "process.json")
-                    _require(isinstance(cell, dict) and cell.get("status") in ("RESOURCE_FAILURE", "TIMEOUT")
-                             and isinstance(solve, dict) and solve.get("output_limit_exceeded") is True,
+                    process = _read_json(root / scope / stage / "process.json")
+                    _require(isinstance(cell, dict) and cell.get("status") in statuses
+                             and isinstance(process, dict) and process.get("output_limit_exceeded") is True,
                              "invalid or excessive uncompressed evidence size")
                 _same(entry["stored_bytes"], (root / stored).stat().st_size, "stored evidence size")
                 decoded = hashlib.sha256()
@@ -682,7 +687,7 @@ def verify_campaign(evidence: Path, *, expected_manifest_sha256: str | None = No
                     proof_checkers: Mapping[str, TrustedProofChecker] | None = None,
                     require_all_proofs: bool = False, checker_timeout: float = 120,
                     checker_memory_mib: int = 4096, checker_output_mib: int = 1024,
-                    max_failed_proof_mib: int = 0) -> dict:
+                    max_failed_proof_mib: int = 0, max_failed_checker_scratch_mib: int = 0) -> dict:
     """Verify a portable archive without modifying it or trusting stored commands.
 
     Original compressed source files are checked only through explicit id-to-path
@@ -740,7 +745,10 @@ def verify_campaign(evidence: Path, *, expected_manifest_sha256: str | None = No
     _require(count <= MAX_CELLS, "declared rectangle exceeds verifier cell limit")
     _require(type(max_failed_proof_mib) is int and max_failed_proof_mib >= 0,
              "max_failed_proof_mib must be a nonnegative integer")
-    archive = _Archive(root, hashes, config, inventory, field, max_failed_proof_mib << 20)
+    _require(type(max_failed_checker_scratch_mib) is int and max_failed_checker_scratch_mib >= 0,
+             "max_failed_checker_scratch_mib must be a nonnegative integer")
+    archive = _Archive(root, hashes, config, inventory, field,
+                       max_failed_proof_mib << 20, max_failed_checker_scratch_mib << 20)
     cells = _cells(root, count)
     for cell in cells:
         _require(isinstance(cell.get("status"), str) and cell["status"] in FINAL_STATUSES, "unknown or invalid cell status")
@@ -822,6 +830,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--checker-output-mib", type=int, default=1024)
     parser.add_argument("--max-failed-proof-mib", type=int, default=0,
                         help="maximum MiB to replay for a failed solver's oversized proof after an output overrun")
+    parser.add_argument("--max-failed-checker-scratch-mib", type=int, default=0,
+                        help="maximum MiB per temporary file to replay after a checker output overrun")
     args = parser.parse_args(argv)
     try:
         checkers = {}
@@ -839,7 +849,8 @@ def main(argv: list[str] | None = None) -> int:
                     proof_checkers=checkers,
                     require_all_proofs=args.require_all_proofs, checker_timeout=args.checker_timeout,
                     checker_memory_mib=args.checker_memory_mib, checker_output_mib=args.checker_output_mib,
-                    max_failed_proof_mib=args.max_failed_proof_mib)
+                    max_failed_proof_mib=args.max_failed_proof_mib,
+                    max_failed_checker_scratch_mib=args.max_failed_checker_scratch_mib)
     except (OSError, ValueError, KeyError, TypeError, MemoryError, lzma.LZMAError) as error:
         print(json.dumps({"schema": "spectra.general_campaign_verification.v1", "status": "REJECTED",
                           "error": str(error), "claim": "No ranking or scientific gate accepted"}, sort_keys=True))
