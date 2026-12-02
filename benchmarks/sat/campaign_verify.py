@@ -16,7 +16,6 @@ import argparse
 from dataclasses import asdict, dataclass
 from decimal import Decimal
 import csv
-import gzip
 import hashlib
 import io
 import json
@@ -32,7 +31,7 @@ import tempfile
 from typing import Mapping
 
 from benchmarks.sat.campaign import checker_resource_diagnostic, digest, load_inventory, load_solvers, run_process, score_campaign
-from spectra.sat.admission import admit_cnf
+from spectra.sat.admission import _open_dimacs, admit_cnf
 
 MANIFEST = "evidence-sha256.json"
 CLAIM = "Exposed declared-field development measurement only; no leadership or hidden-set claim."
@@ -416,15 +415,14 @@ def _cells(root: Path, count: int) -> list[dict]:
 
 def _original_source(source: Path, instance: dict, receipt: dict, maximum_bytes: int) -> None:
     # This path comes exclusively from a caller-supplied mapping, never an archive.
-    _require(digest(source) == instance["sha256"], f"explicit original source hash differs: {instance['id']}")
-    opener = lzma.open if source.suffix.lower() == ".xz" else gzip.open if source.suffix.lower() == ".gz" else open
-    value, length = hashlib.sha256(), 0
-    with opener(source, "rb") as stream:
-        while chunk := stream.read(1 << 20):
-            length += len(chunk)
-            _require(length <= maximum_bytes, "explicit original source exceeds decompression limit")
-            value.update(chunk)
-    _require(value.hexdigest() == receipt["dimacs_sha256"] and length == receipt["dimacs_bytes"],
+    hash_error = f"explicit original source hash differs: {instance['id']}"
+    _require(digest(source) == instance["sha256"], hash_error)
+    read_limit = maximum_bytes + 1
+    with _open_dimacs(source, source.stat().st_size, read_limit) as (decoded, _, original):
+        while decoded.read(min(64 * 1024, read_limit - decoded.count)):
+            _require(decoded.count <= maximum_bytes, "explicit original source exceeds decompression limit")
+    _require(original.hash.hexdigest() == instance["sha256"], hash_error)
+    _require(decoded.hash.hexdigest() == receipt["dimacs_sha256"] and decoded.count == receipt["dimacs_bytes"],
              f"explicit source decompression differs: {instance['id']}")
 
 

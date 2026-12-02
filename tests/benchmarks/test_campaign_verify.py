@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import gzip
 import json
+import lzma
 import os
 from pathlib import Path
 import shutil
@@ -546,19 +547,26 @@ def test_resealed_compression_receipts_cannot_hide_corruption(tmp_path, compress
         verify_campaign(archive)
 
 
-def test_explicit_original_source_mapping_checks_hash_and_decompressed_identity(tmp_path, archive):
+@pytest.mark.parametrize("extension", ["gz", "xz"])
+def test_explicit_original_source_mapping_checks_hash_and_decompressed_identity(tmp_path, archive, extension):
     raw = archive / "instances/00000/input.cnf"
-    source = tmp_path / "source.cnf.gz"
-    source.write_bytes(gzip.compress(raw.read_bytes(), mtime=0))
+    source = tmp_path / ("source.cnf." + extension)
+    original = raw.read_bytes()
+    if extension == "gz":
+        source.write_bytes(gzip.compress(original, mtime=0))
+    else:
+        header, body = original.split(b"\n", 1)
+        source.write_bytes(lzma.compress(header + b"\n") + bytes(4) + lzma.compress(body))
+    archived_path = "not-accessed/" + source.name
     inventory = read_json(archive / "inventory.json")
-    inventory["instances"][0].update(path="not-accessed/source.cnf.gz", sha256=digest(source))
+    inventory["instances"][0].update(path=archived_path, sha256=digest(source))
     write_json(archive / "inventory.json", inventory)
     config = read_json(archive / "campaign.json")
     config["inventory_sha256"] = digest(archive / "inventory.json")
     write_json(archive / "campaign.json", config)
     receipt_path = raw.with_name("admission.json")
     receipt = read_json(receipt_path)
-    receipt.update(original_source="not-accessed/source.cnf.gz", original_source_sha256=digest(source), original_source_bytes=source.stat().st_size)
+    receipt.update(original_source=archived_path, original_source_sha256=digest(source), original_source_bytes=source.stat().st_size)
     write_json(receipt_path, receipt)
     cells = cell_records(archive)
     for cell in cells:
