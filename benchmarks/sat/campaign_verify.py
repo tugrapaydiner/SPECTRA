@@ -814,6 +814,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="explicit local checker invoked as PATH CNF PROOF; requires exit 0 and exact 's VERIFIED'")
     parser.add_argument("--lrat-checker", action="append", default=[], metavar="SOLVER_ID=PATH",
                         help="local lrat-check invoked as PATH CNF PROOF; requires exit 0 and exact 'c VERIFIED'")
+    parser.add_argument("--lrat-trim-checker", action="append", default=[], metavar="SOLVER_ID=PATH",
+                        help="local lrat-trim invoked as PATH CNF PROOF, requiring exit 20 and exact 's VERIFIED'")
     parser.add_argument("--require-all-proofs", action="store_true", help="fail unless every verified UNSAT cell receives a fresh proof check")
     parser.add_argument("--checker-timeout", type=float, default=120)
     parser.add_argument("--checker-memory-mib", type=int, default=4096)
@@ -822,11 +824,15 @@ def main(argv: list[str] | None = None) -> int:
                         help="maximum MiB to replay for a failed solver's oversized proof after an output overrun")
     args = parser.parse_args(argv)
     try:
-        checkers = {key: TrustedProofChecker(path)
-                    for key, path in _mapping(args.proof_checker, "proof checkers").items()}
-        for key, path in _mapping(args.lrat_checker, "LRAT checkers").items():
-            _require(key not in checkers, f"choose only one proof checker for {key}")
-            checkers[key] = TrustedProofChecker(path, success_line="c VERIFIED")
+        checkers = {}
+        for values, label, success_line, exit_code in (
+            (args.proof_checker, "proof checkers", "s VERIFIED", 0),
+            (args.lrat_checker, "LRAT checkers", "c VERIFIED", 0),
+            (args.lrat_trim_checker, "lrat-trim checkers", "s VERIFIED", 20),
+        ):
+            for key, path in _mapping(values, label).items():
+                _require(key not in checkers, f"choose only one proof checker for {key}")
+                checkers[key] = TrustedProofChecker(path, success_line=success_line, accepted_exit_codes=(exit_code,))
         result = verify_campaign(args.evidence, expected_manifest_sha256=args.expected_manifest_sha256,
                     original_sources=_mapping(args.original_source, "original sources"),
                     recheck_models=args.recheck_models,
