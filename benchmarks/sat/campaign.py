@@ -15,7 +15,6 @@ import csv
 from dataclasses import asdict
 from datetime import datetime, timezone
 from decimal import Decimal
-import gzip
 import hashlib
 import io
 import json
@@ -369,18 +368,22 @@ def stage_input(source: Path, expected_hash: str, output: Path, maximum_bytes: i
     """Retain byte-identical uncompressed DIMACS and a strict admission receipt."""
     if digest(source) != expected_hash:
         raise ValueError("source SHA-256 differs from the predeclared inventory")
-    opener = lzma.open if source.suffix.lower() == ".xz" else gzip.open if source.suffix.lower() == ".gz" else open
-    with opener(source, "rb") as incoming, output.open("xb") as outgoing:
-        size = 0
-        while chunk := incoming.read(1 << 20):
-            size += len(chunk)
-            if size > maximum_bytes:
+    source_size = source.stat().st_size
+    read_limit = maximum_bytes + 1  # Distinguish exact-limit EOF from oversized input.
+    with (
+        _open_dimacs(source, source_size, read_limit) as (incoming, _, original),
+        output.open("xb") as outgoing,
+    ):
+        while chunk := incoming.read(min(64 * 1024, read_limit - incoming.count)):
+            if incoming.count > maximum_bytes:
                 raise MemoryError("decompressed DIMACS exceeds the declared byte limit")
             outgoing.write(chunk)
+    if original.hash.hexdigest() != expected_hash:
+        raise ValueError("source SHA-256 changed during staging")
     receipt = admit_cnf(output, max_source_bytes=maximum_bytes, max_dimacs_bytes=maximum_bytes)
     record = asdict(receipt)
     record.update(original_source=str(source), original_source_sha256=expected_hash,
-                  original_source_bytes=source.stat().st_size)
+                  original_source_bytes=original.count)
     write_json(output.with_name("admission.json"), record)
 
 

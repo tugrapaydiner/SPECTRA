@@ -66,6 +66,27 @@ def test_staging_preserves_exact_decompressed_bytes_and_identity(tmp_path, exten
     assert receipt["dimacs_sha256"] == hashlib.sha256(original).hexdigest()
 
 
+def test_staging_preserves_xz_members_separated_by_padding(tmp_path):
+    header, clause = b"p cnf 1 1\n", b"1 0\n"
+    source = tmp_path / "source.cnf.xz"
+    source.write_bytes(lzma.compress(header) + bytes(4) + lzma.compress(clause) + bytes(4))
+    target = tmp_path / "input.cnf"
+    stage_input(source, digest(source), target, len(header + clause))
+    assert target.read_bytes() == header + clause
+    receipt = json.loads((tmp_path / "admission.json").read_text())
+    assert receipt["original_source_bytes"] == source.stat().st_size
+    assert receipt["dimacs_sha256"] == digest(target)
+
+
+@pytest.mark.parametrize("trailer", [bytes(2), b"trailing data"])
+def test_staging_rejects_invalid_xz_after_a_complete_formula(tmp_path, trailer):
+    source = tmp_path / "source.cnf.xz"
+    source.write_bytes(lzma.compress(b"p cnf 1 1\n1 0\n") + trailer)
+    with pytest.raises(lzma.LZMAError):
+        stage_input(source, digest(source), tmp_path / "input.cnf", 1024)
+    assert not (tmp_path / "admission.json").exists()
+
+
 def test_staging_rejects_mutated_source_and_decompression_overflow(tmp_path):
     source = tmp_path / "source.gz"
     source.write_bytes(gzip.compress(b"p cnf 1 1\n1 0\n"))
