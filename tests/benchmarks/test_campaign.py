@@ -455,7 +455,8 @@ def test_pigeonhole_worker_requires_a_complete_bounded_certificate(tmp_path, cap
     assert not proof.exists()
 
 
-def test_pigeonhole_worker_checks_direct_choices(tmp_path):
+@pytest.mark.parametrize("chained", [False, True])
+def test_pigeonhole_worker_checks_direct_choices(tmp_path, chained):
     from itertools import combinations
     import subprocess
     from benchmarks.sat.pigeonhole import write_pigeonhole_proof
@@ -464,12 +465,20 @@ def test_pigeonhole_worker_checks_direct_choices(tmp_path):
     choices = [(2, -5, 1), (-9, 7, 4), (3, 10, -8), (12, -6, 11)]
     covers = [row[i % 3:] + row[:i % 3] for i, row in enumerate(choices)]
     exclusions = [(-a, -b) for left, right in combinations(choices, 2) for a, b in zip(left, right)]
+    nvars = 12
+    if chained:
+        covers = choices
+        links = []
+        for left, right in exclusions:
+            nvars += 1
+            links.extend([(left, nvars), (-nvars, right)])
+        exclusions = links
     source, proof = tmp_path / "input.cnf", tmp_path / "proof.lrat"
     # The fourth row can reuse the third row's last choice when that exclusion is absent.
     within_row = (-choices[0][0], -choices[0][1])
-    write_dimacs(source, 12, [*covers, *exclusions[:-1], within_row])
+    write_dimacs(source, nvars, [*covers, *exclusions[:-1], within_row])
     assert not write_pigeonhole_proof(source, proof, 1 << 20) and not proof.exists()
-    source = write_dimacs(tmp_path / "complete.cnf", 12, [*covers, *exclusions])
+    source = write_dimacs(tmp_path / "complete.cnf", nvars, [*covers, *exclusions])
     assert write_pigeonhole_proof(source, proof, 1 << 20)
     checker = os.environ.get("LRAT_CHECK")
     if not checker and os.environ.get("DRAT_TRIM"):

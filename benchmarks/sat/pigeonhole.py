@@ -96,11 +96,13 @@ def _find_direct_core(admitted):
         if len(clause) == 2:
             a, b = -clause[0], -clause[1]
             conflicts[a][b] = conflicts[b][a] = number
-        elif 3 <= len(clause) <= 16 and len(set(map(abs, clause))) == len(clause):
+        elif 3 <= len(clause) <= 24 and len(set(map(abs, clause))) == len(clause):
             rows[len(clause)].append((number, clause))
 
     remaining = 1_000_000
     for width, choices in rows.items():
+        if width > 16:
+            continue
         for index in range(len(choices) - width):
             cover, anchor = choices[index]
             cells, covers, used = [anchor], [cover], set(map(abs, anchor))
@@ -129,7 +131,70 @@ def _find_direct_core(admitted):
                     mutex = {(p, q, h): conflicts[a][b] for p, q in combinations(range(len(cells)), 2)
                              for h, (a, b) in enumerate(zip(cells[p], cells[q]))}
                     return cells, covers, mutex
+
+    remaining = min(remaining, 100_000)
+    for width, choices in rows.items():
+        for index in range(len(choices) - width):
+            group = choices[index:index + width + 1]
+            cells = [row for _, row in group]
+            remaining -= width * len(cells)
+            if remaining < 0:
+                return None
+            if len({abs(v) for row in cells for v in row}) != width * len(cells):
+                continue
+            # Encoders often keep the same hole order even when auxiliaries link the choices.
+            mutex, remaining = _chained_mutex(cells, conflicts, remaining)
+            if mutex is not None:
+                return cells, [number for number, _ in group], mutex
     return None
+
+
+def _chained_mutex(cells, conflicts, remaining):
+    mutex = {}
+    for h, column in enumerate(zip(*cells)):
+        for p, first in enumerate(column[:-1]):
+            others = column[p + 1:]
+            direct = conflicts.get(first, {})
+            missing = {-v for v in others if v not in direct}
+            remaining -= len(others)
+            if remaining < 0:
+                return None, remaining
+            if missing:
+                parents, remaining = _implication_parents(first, missing, conflicts, remaining)
+                if parents is None:
+                    return None, remaining
+            for q, other in enumerate(others, p + 1):
+                if other in direct:
+                    mutex[p, q, h] = direct[other]
+                else:
+                    hints, literal = [], -other
+                    while literal != first:
+                        literal, reason = parents[literal]
+                        hints.append(reason)
+                    remaining -= len(hints)
+                    if remaining < 0:
+                        return None, remaining
+                    hints.reverse()
+                    mutex[p, q, h] = hints
+    return mutex, remaining
+
+
+def _implication_parents(first, missing, conflicts, remaining):
+    queue, parents = [first], {first: None}
+    for source in queue:
+        for blocked, reason in conflicts.get(source, {}).items():
+            remaining -= 1
+            if remaining < 0:
+                return None, remaining
+            implied = -blocked
+            if implied in parents or blocked in parents:
+                continue  # A consistent trail gives unit hints up to the final conflict.
+            parents[implied] = (source, reason)
+            missing.discard(implied)
+            if not missing:
+                return parents, remaining
+            queue.append(implied)
+    return None, remaining
 
 
 def _pattern(bits, value):
@@ -233,7 +298,11 @@ def write_admitted_pigeonhole_proof(admitted, proof, max_rows, max_literals, max
                             min(max_literals, 1_000_000), min(max_bytes, 8 << 20))
         try:
             if core is None:
-                _reduce_pigeonhole(writer, admitted.nvars, *direct)
+                cells, covers, mutex = direct
+                for (p, q, h), reason in mutex.items():
+                    if isinstance(reason, list):
+                        mutex[p, q, h] = writer.add([-cells[p][h], -cells[q][h]], reason)
+                _reduce_pigeonhole(writer, admitted.nvars, cells, covers, mutex)
             else:
                 _write_lrat(writer, admitted.nvars, admitted.clauses, core)
         except ProofLimit:
