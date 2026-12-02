@@ -50,7 +50,8 @@ def fake_solver(ident: str, code: str, **extra) -> dict:
             "command": [sys.executable, "-c", code, "{cnf}", "{proof}"], **extra}
 
 
-def make_campaign(base: Path, formulas: list[tuple[str, str, str]], solvers: list[dict], *, compressed: bool = False) -> Path:
+def make_campaign(base: Path, formulas: list[tuple[str, str, str]], solvers: list[dict], *,
+                  compressed: bool = False, file_limit_mib: int = 16) -> Path:
     base.mkdir()
     instances = []
     for index, (ident, cnf, expected) in enumerate(formulas):
@@ -67,7 +68,7 @@ def make_campaign(base: Path, formulas: list[tuple[str, str, str]], solvers: lis
     output = base / "evidence"
     run_campaign(argparse.Namespace(inventory=inventory, solvers=field, out=output,
                  checker=base / "absent-checker", timeout=5.0, checker_timeout=5.0,
-                 memory_mib=256, output_mib=16, dimacs_mib=16, compress_evidence=compressed))
+                 memory_mib=256, output_mib=file_limit_mib, dimacs_mib=file_limit_mib, compress_evidence=compressed))
     return output
 
 
@@ -502,6 +503,33 @@ def test_cli_rejects_two_checker_contracts_for_one_solver(tmp_path, capsys):
     checker = f"solver={sys.executable}"
     assert verifier.main([str(tmp_path), "--proof-checker", checker, "--lrat-checker", checker]) == 1
     assert "only one proof checker" in json.loads(capsys.readouterr().out)["error"]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows polls proof files for output overruns")
+def test_replay_of_an_oversized_failed_proof_needs_an_explicit_bound(tmp_path):
+    solver = fake_solver("writer", "from pathlib import Path; import sys; "
+                         "Path(sys.argv[2]).write_bytes(b'0\\n' * 530000); raise SystemExit(20)")
+    root = make_campaign(tmp_path / "run", [("input", "p cnf 1 1\n1 0\n", "SAT")],
+                         [solver], compressed=True, file_limit_mib=1)
+    cell, = cell_records(root)
+    assert cell["status"] == "RESOURCE_FAILURE" and (1 << 20) < cell["proof_bytes"] <= (2 << 20)
+    with pytest.raises(VerificationError, match="excessive uncompressed evidence size"):
+        verify_campaign(root)
+    with pytest.raises(VerificationError, match="excessive uncompressed evidence size"):
+        verify_campaign(root, max_failed_proof_mib=1)
+    result = verify_campaign(root, max_failed_proof_mib=2, require_all_proofs=True)
+    assert result["scores_recomputed"] and result["fresh_answer_checks"]["proofs_rechecked"] == 0
+    assert read_json(root / "summary.json")["standings"][0]["solved"] == 0
+    for filename, key, value in [("solve/process.json", "output_limit_exceeded", False),
+                                 ("cell.json", "status", "UNSAT_VERIFIED")]:
+        record = root / cell["directory"] / filename
+        original = read_json(record)
+        write_json(record, {**original, key: value})
+        seal(root)
+        with pytest.raises(VerificationError, match="excessive uncompressed evidence size"):
+            verify_campaign(root, max_failed_proof_mib=2)
+        write_json(record, original)
+    seal(root)
 
 
 def test_compressed_archive_decodes_identities_and_rechecks_complete_model(compressed_base):
