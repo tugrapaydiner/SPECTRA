@@ -812,13 +812,34 @@ def test_checker_resource_diagnostics_do_not_become_invalid_proofs(tmp_path, pro
     assert ("checker_resource_diagnostic" in retained) == (expected == "CHECKER_RESOURCE_FAILURE")
 
 
-def test_dsr_io_failure_only_recognizes_explicit_lsr_output():
-    process = {"returncode": 255, "command": ["/trusted/dsr-trim", "/input.cnf", "/proof.dsr", "/derived.lsr"]}
+@pytest.mark.skipif(os.name != "nt", reason="native Windows exit status")
+def test_windows_records_dsr_exit_minus_one_as_native_status(tmp_path, monkeypatch):
+    executable = Path(sys._base_executable).resolve()
+    checker = tmp_path / "dsr-trim.exe"
+    shutil.copyfile(executable, checker)
+    monkeypatch.setenv("PATH", str(executable.parent) + os.pathsep + os.environ["PATH"])
+    monkeypatch.setenv("PYTHONHOME", sys.base_prefix)
+    code = "raise SystemExit(-1)"
+    limits = {"timeout": 5, "memory_mib": 128, "output_mib": 1}
+    process = run_process([str(checker), "-c", code], tmp_path / "checker", **limits)
+    assert process["returncode"] == 0xFFFFFFFF
+    ordinary = run_process([sys.executable, "-c", code], tmp_path / "ordinary", **limits)
+    assert ordinary["returncode"] == -1
+
+
+@pytest.mark.parametrize(("executable", "returncode"), [
+    ("/trusted/dsr-trim", 255),
+    (r"C:\trusted\DSR-TRIM.EXE", 0xFFFFFFFF),
+])
+def test_dsr_io_failure_only_recognizes_explicit_lsr_output(executable, returncode):
+    process = {"returncode": returncode, "command": [executable, "/input.cnf", "/proof.dsr", "/derived.lsr"]}
     output_error = "c Error: Unable to open the file /derived.lsr"
     assert checker_resource_diagnostic("DSR", process, [], [output_error]) == output_error
     assert checker_resource_diagnostic("DSR", process, [], ["c Error: Unable to open the file /proof.dsr"]) is None
     assert checker_resource_diagnostic("DSR", {**process, "returncode": 1}, [], [output_error]) is None
     assert checker_resource_diagnostic("DRAT", process, [], [output_error]) is None
+    assert checker_resource_diagnostic("DSR", {**process, "returncode": -1}, [], [output_error]) is None
+    assert checker_resource_diagnostic("DSR", {**process, "command": ["other", *process["command"][1:]]}, [], [output_error]) is None
 
 
 @pytest.mark.parametrize("requested,expected", [

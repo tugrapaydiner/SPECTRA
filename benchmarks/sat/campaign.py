@@ -21,7 +21,7 @@ import json
 import lzma
 import math
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import platform
 import re
 import shutil
@@ -323,6 +323,10 @@ def _run_posix(command, destination, workdir, environment, timeout, memory_mib, 
                     pass
 
 
+def _windows_dsr_trim(command: list[str]) -> bool:
+    return bool(command) and PureWindowsPath(command[0]).name.casefold() == "dsr-trim.exe"
+
+
 def run_process(command: list[str], destination: Path, *, timeout: float,
                 memory_mib: int, output_mib: int, workdir: Path | None = None,
                 output_directory: Path | None = None) -> dict:
@@ -350,6 +354,8 @@ def run_process(command: list[str], destination: Path, *, timeout: float,
         from benchmarks.sat.windows_process import run_windows
         record.update(run_windows(command, destination, workdir, environment,
                                   timeout, memory_mib, output_mib, output_directory))
+        if record["returncode"] == -1 and _windows_dsr_trim(command):
+            record["returncode"] = 0xFFFFFFFF  # dsr-trim calls exit(-1) on ordinary file errors.
     else:
         _run_posix(command, destination, workdir, environment,
                    timeout, memory_mib, output_mib, record)
@@ -717,7 +723,7 @@ def checker_resource_diagnostic(proof_format: str, process: dict, stdout_lines, 
 
     drat-trim's retained source exits zero for its explicit MEMOUT diagnostics;
     its initial allocation failure instead prints MEMORY ALLOCATION ERROR.
-    The bundled dsr-trim allocation wrappers exit(-1), observed as code 255.
+    The bundled dsr-trim exits via exit(-1) on file and allocation errors.
     Generic nonzero codes and unrecognized messages remain proof failures.
     """
     proof_format = proof_format.upper()
@@ -734,12 +740,15 @@ def checker_resource_diagnostic(proof_format: str, process: dict, stdout_lines, 
             if (line == "s MEMORY ALLOCATION ERROR" or memory.fullmatch(line)
                     or re.fullmatch(r"c MEMOUT reallocation of hash table [0-9]+ failed", line)):
                 return line
-    elif proof_format == "DSR" and code == 255:
+    elif proof_format == "DSR":
         command = process.get("command", [])
+        windows_failure = code == 0xFFFFFFFF and _windows_dsr_trim(command)
+        if code != 255 and not windows_failure:
+            return None
         # dsr-trim CNF DSR LSR uses the third positional path for output. A
         # generic fopen failure could instead mean a missing solver proof.
         output_path = (command[3] if len(command) == 4
-                       and Path(command[0]).name == "dsr-trim" else None)
+                       and (windows_failure or Path(command[0]).name == "dsr-trim") else None)
         for raw in stderr_lines:
             line = raw.strip()
             if re.fullmatch(r"Ran out of memory on x(?:malloc|calloc|realloc)\(\)", line):
