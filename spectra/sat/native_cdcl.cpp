@@ -1409,6 +1409,93 @@ class DomainSearch {
       model[v - 1] = present[v] ? (first_value(domains[group[v]]) >> bit[v]) & 1 : 0;
     return true;
   }
+
+  bool find_cover(int nvars, const std::int32_t *literals, std::size_t literal_count,
+                  const std::uint64_t *offsets, std::size_t clause_count, std::uint8_t *model) {
+    constexpr int max_choices = 512, max_columns = 256;
+    using Choices = std::bitset<max_choices>;
+    using Columns = std::bitset<max_columns>;
+    if (exhausted || nvars > max_choices || clause_count > 4096 || !spend(clause_count)) return false;
+    std::size_t column_count = 0;
+    for (std::size_t c = 0; c < clause_count; ++c) {
+      const auto width = offsets[c + 1] - offsets[c];
+      if (width < 2) return false;
+      if (width > 2 && ++column_count > max_columns) return false;
+    }
+    if (!column_count || column_count == clause_count) return false;
+    constexpr unsigned words = (max_choices + 63) / 64;
+    if (!spend(literal_count * (words + 1) + nvars)) return false;
+
+    std::vector<Choices> columns, incompatible(nvars);
+    std::vector<Columns> covers(nvars);
+    std::vector<int> polarity(nvars);
+    Choices available;
+    Columns required;
+    columns.reserve(column_count);
+    for (std::size_t c = 0; c < clause_count; ++c) {
+      if (offsets[c + 1] - offsets[c] == 2) continue;
+      Choices options;
+      for (auto j = offsets[c]; j < offsets[c + 1]; ++j) {
+        const int lit = literals[j], v = std::abs(lit) - 1, sign = lit > 0 ? 1 : -1;
+        if (polarity[v] && polarity[v] != sign) return false;
+        polarity[v] = sign;
+        options.set(v);
+        covers[v].set(columns.size());
+      }
+      for (auto j = offsets[c]; j < offsets[c + 1]; ++j)
+        incompatible[std::abs(literals[j]) - 1] |= options;
+      available |= options;
+      required.set(columns.size());
+      columns.push_back(options);
+    }
+    for (std::size_t c = 0; c < clause_count; ++c) {
+      if (offsets[c + 1] - offsets[c] != 2) continue;
+      const int x = literals[offsets[c]], y = literals[offsets[c] + 1];
+      const int a = std::abs(x) - 1, b = std::abs(y) - 1;
+      if (polarity[a] != (x > 0 ? -1 : 1) || polarity[b] != (y > 0 ? -1 : 1)) return false;
+      if (a == b) available.reset(a);
+      incompatible[a].set(b);
+      incompatible[b].set(a);
+    }
+
+    // Algorithm X tries exactly one choice per long clause, starting with the fewest options.
+    Choices selected;
+    const auto visit = [&](const auto &self, const Choices &live, const Columns &needed) -> bool {
+      if (needed.none()) return true;
+      if (!spend(nvars + column_count)) return false;
+      Choices best;
+      std::size_t smallest = nvars + 1;
+      for (std::size_t c = 0; c < column_count; ++c) {
+        if (!needed.test(c)) continue;
+        if (!spend(words)) return false;
+        const Choices options = live & columns[c];
+        const auto count = options.count();
+        if (!count) return false;
+        if (count < smallest) {
+          best = options;
+          smallest = count;
+          if (count == 1) break;
+        }
+      }
+      for (int v = 0; v < nvars; ++v) {
+        if (!best.test(v)) continue;
+        if (self(self, live & ~incompatible[v], needed & ~covers[v])) {
+          selected.set(v);
+          return true;
+        }
+        if (exhausted) break;
+      }
+      return false;
+    };
+    if (!visit(visit, available, required) || !spend(literal_count + clause_count)) return false;
+    for (int v = 0; v < nvars; ++v)
+      model[v] = polarity[v] && (selected.test(v) == (polarity[v] > 0));
+    for (std::size_t c = 0; c < clause_count; ++c) {
+      if (std::none_of(literals + offsets[c], literals + offsets[c + 1],
+                       [&](int lit) { return (model[std::abs(lit) - 1] != 0) == (lit > 0); })) return false;
+    }
+    return true;
+  }
 };
 
 }  // namespace
@@ -1424,7 +1511,8 @@ SPECTRA_EXPORT int spectra_g_native_domain_model(
     if (!budget || nvars > 4096 || clause_count > 20000 || literal_count > 200000) return 0;
     check_offsets(literals, literal_count, offsets, clause_count, "domain");
     DomainSearch search(budget);
-    const bool found = search.find(static_cast<int>(nvars), literals, literal_count, offsets, clause_count, model);
+    const bool found = search.find(static_cast<int>(nvars), literals, literal_count, offsets, clause_count, model) ||
+                       search.find_cover(static_cast<int>(nvars), literals, literal_count, offsets, clause_count, model);
     *work = search.work;
     return found ? 10 : 0;
   } catch (const std::exception &error) {

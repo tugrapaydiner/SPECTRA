@@ -1032,6 +1032,19 @@ def test_domain_model_handles_all_64_group_values(runtime):
     assert 0 < work <= 10_000
 
 
+def test_domain_model_finds_a_signed_matching_within_budget(runtime):
+    side = 7
+    choices = [tuple((1 if (i + j) % 2 else -1) * (i * side + j + 1) for j in range(side))
+               for i in range(side)]
+    clauses = tuple(zip(*choices)) + tuple((-a, -b) for row in choices for a, b in combinations(row, 2))
+    nvars = side * side + 1
+    assert runtime._find_domain_model(nvars, clauses, 1)[0] is None
+    model, work = runtime._find_domain_model(nvars, clauses, 10_000)
+    assert model is not None and not model[-1]
+    assert all(any(model[abs(lit) - 1] == (lit > 0) for lit in row) for row in clauses)
+    assert 0 < work <= 10_000
+
+
 def test_weighted_repair_checks_each_original_assignment(runtime):
     from itertools import product
 
