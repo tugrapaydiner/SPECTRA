@@ -573,7 +573,7 @@ def _structural_lrat(admitted, path, limits):
 
 def native_worker(args: argparse.Namespace) -> int:
     from benchmarks.sat.competition_input import admit_and_load_cnf
-    from spectra.sat.native_cdcl import NativeCDCLRuntime, NativeStats, _uint64, write_drup
+    from spectra.sat.native_cdcl import NativeCDCLRuntime, NativeStats, _pack_cnf, _uint64, write_drup
     # Validate even when preprocessing settles the formula without a CDCL call.
     for name in ("max_conflicts", "max_learned_literals"):
         _uint64(getattr(args, name), name)
@@ -585,7 +585,7 @@ def native_worker(args: argparse.Namespace) -> int:
         for name in ("max_proof_clauses", "max_proof_literals", "max_proof_bytes"):
             _uint64(getattr(args, name), name)
     started = time.perf_counter()
-    admitted = admit_and_load_cnf(args.cnf)
+    admitted = admit_and_load_cnf(args.cnf, defer_large=binary_library is None)
     runtime = NativeCDCLRuntime(args.library)
     strategy, structural_status = "native", None
     if lrat:
@@ -617,11 +617,16 @@ def native_worker(args: argparse.Namespace) -> int:
             metadata["proof_budget_reason"] = "LRAT certificate limit"
     elif binary_library is None:
         solver_started = time.perf_counter()
-        status, model, proof, stats, _ = runtime.solve_residual(
-            admitted.nvars, admitted.clauses, max_conflicts=args.max_conflicts,
-            max_learned_literals=args.max_learned_literals)
-        native_elapsed = time.perf_counter() - solver_started
-        metadata = {}
+        # Only the packed buffers are needed while the native clause database is live.
+        literals, offsets = _pack_cnf(admitted.nvars, admitted.clauses)[1:]
+        packed_at = time.perf_counter()
+        status, model, proof, stats = runtime._solve_buffers(
+            admitted.nvars, literals, offsets, args.max_conflicts, args.max_learned_literals)
+        finished = time.perf_counter()
+        del literals, offsets
+        native_elapsed = finished - solver_started
+        metadata = {"canonical_input_seconds": packed_at - solver_started,
+                    "native_call_seconds": finished - packed_at}
     else:
         status, model, proof, stats, metadata = _native_preprocessed_solve(args, admitted, runtime)
         native_elapsed = metadata["native_solve_seconds"]

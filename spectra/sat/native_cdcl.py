@@ -725,7 +725,11 @@ class NativeCDCLRuntime:
         self, nvars: int, canonical: tuple[Clause, ...], *,
         max_conflicts: int, max_learned_literals: int,
     ) -> tuple[int, tuple[bool, ...], DRUPProof | None, NativeStats, tuple[Clause, ...]]:
-        canonical, literals, offsets = _pack_canonical(canonical)
+        _, literals, offsets = _pack_canonical(canonical)
+        result = self._solve_buffers(nvars, literals, offsets, max_conflicts, max_learned_literals)
+        return (*result, canonical)
+
+    def _solve_buffers(self, nvars, literals, offsets, max_conflicts, max_learned_literals):
         pointer = ctypes.c_void_p()
         size = ctypes.c_size_t()
         code = self._library.spectra_g_native_solve(
@@ -733,7 +737,7 @@ class NativeCDCLRuntime:
             literals,
             len(literals),
             offsets,
-            len(canonical),
+            len(offsets) - 1,
             max_conflicts,
             max_learned_literals,
             ctypes.byref(pointer),
@@ -751,7 +755,7 @@ class NativeCDCLRuntime:
         status, observed_nvars, stats, model, proof = _decode(data)
         if observed_nvars != nvars:
             raise RuntimeError("native result variable count differs")
-        return status, model, proof, stats, canonical
+        return status, model, proof, stats
 
 
 class _RUPDatabase:

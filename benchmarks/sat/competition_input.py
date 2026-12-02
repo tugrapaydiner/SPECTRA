@@ -1,10 +1,11 @@
 """Admit and load official SAT Competition CNF files without bypassing receipts.
 
 Admission records the source and decoded identities for plain, gzip and XZ
-inputs. Replay reads the source again to build an immutable clause bank.
+inputs. Replay binds the original clause order to those identities.
 """
 from __future__ import annotations
 
+from collections.abc import Iterator
 from dataclasses import dataclass
 import hashlib
 from pathlib import Path
@@ -23,9 +24,24 @@ _READ_CHUNK = 1 << 20
 
 
 @dataclass(frozen=True)
+class _ReplayedClauses:
+    """Each complete pass verifies the decoded rows and original bytes."""
+
+    source: Path
+    receipt: CNFAdmission
+    source_limit: int
+
+    def __len__(self) -> int:
+        return self.receipt.declared_clauses
+
+    def __iter__(self) -> Iterator[Clause]:
+        return _iter_clauses(self.source, self.receipt, self.source_limit)
+
+
+@dataclass(frozen=True)
 class AdmittedCNF:
     receipt: CNFAdmission
-    clauses: tuple[Clause, ...]
+    clauses: tuple[Clause, ...] | _ReplayedClauses
 
     @property
     def nvars(self) -> int:
@@ -50,9 +66,8 @@ def _source_identity(path: Path, limit: int) -> tuple[int, str]:
     return total, digest.hexdigest()
 
 
-def _replay_clauses(path: Path, receipt: CNFAdmission,
-                    max_source_bytes: int = DEFAULT_MAX_SOURCE_BYTES) -> tuple[Clause, ...]:
-    clauses: list[Clause] = []
+def _iter_clauses(path: Path, receipt: CNFAdmission, max_source_bytes: int) -> Iterator[Clause]:
+    clauses_seen = 0
     current: list[int] = []
     shared_literals = None
     header_seen = False
@@ -133,12 +148,13 @@ def _replay_clauses(path: Path, receipt: CNFAdmission,
                     current.append(literal)
                     continue
                 row = tuple(current)
-                clauses.append(row)
+                clauses_seen += 1
                 semantic.update(b" ".join(str(value).encode("ascii") for value in row))
                 if row:
                     semantic.update(b" ")
                 semantic.update(b"0\n")
                 current = []
+                yield row
 
     if reader.count != receipt.dimacs_bytes or reader.hash.hexdigest() != receipt.dimacs_sha256:
         raise ValueError("replay decoded identity differs from admission receipt")
@@ -148,11 +164,17 @@ def _replay_clauses(path: Path, receipt: CNFAdmission,
         raise ValueError("unterminated final clause")
     if declared_variables != receipt.declared_variables:
         raise ValueError("replay variable count differs from admission receipt")
-    if declared_clauses != receipt.declared_clauses or len(clauses) != declared_clauses:
+    if declared_clauses != receipt.declared_clauses or clauses_seen != declared_clauses:
         raise ValueError("replay clause count differs from admission receipt")
     if semantic.hexdigest() != receipt.semantic_sha256:
         raise ValueError("replay semantic identity differs from admission receipt")
-    return tuple(clauses)
+    if _source_identity(path, max_source_bytes) != (receipt.source_bytes, receipt.source_sha256):
+        raise ValueError("source identity changed during admission or replay")
+
+
+def _replay_clauses(path: Path, receipt: CNFAdmission,
+                    max_source_bytes: int = DEFAULT_MAX_SOURCE_BYTES) -> tuple[Clause, ...]:
+    return tuple(_iter_clauses(path, receipt, max_source_bytes))
 
 
 def admit_and_load_cnf(
@@ -161,9 +183,11 @@ def admit_and_load_cnf(
     max_source_bytes: int = DEFAULT_MAX_SOURCE_BYTES,
     max_dimacs_bytes: int = DEFAULT_MAX_DIMACS_BYTES,
     max_variable_bitmap_bytes: int = DEFAULT_MAX_VARIABLE_BITMAP_BYTES,
+    defer_large: bool = False,
 ) -> AdmittedCNF:
     """Return clauses bound to the decoded bytes and rechecked source receipt.
 
+    Large deferred inputs recheck both identities on each complete iteration.
     The final source recheck detects persistent changes during admission/replay;
     it is not a filesystem lock or an atomic snapshot against hostile writers.
     """
@@ -182,7 +206,8 @@ def admit_and_load_cnf(
         max_dimacs_bytes=max_dimacs_bytes,
         max_variable_bitmap_bytes=max_variable_bitmap_bytes,
     )
-    clauses = _replay_clauses(source, receipt, max_source_bytes)
-    if _source_identity(source, max_source_bytes) != (receipt.source_bytes, receipt.source_sha256):
-        raise ValueError("source identity changed during admission or replay")
-    return AdmittedCNF(receipt, clauses)
+    # Larger inputs bypass the specialized proof and model searches.
+    if (defer_large and receipt.dimacs_bytes > 1 << 20 and receipt.declared_clauses > 32_768
+            and not receipt.empty_clauses):
+        return AdmittedCNF(receipt, _ReplayedClauses(source, receipt, max_source_bytes))
+    return AdmittedCNF(receipt, _replay_clauses(source, receipt, max_source_bytes))
