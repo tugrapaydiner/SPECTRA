@@ -26,6 +26,7 @@ def test_plain_gzip_and_xz_replay_the_same_admitted_formula(tmp_path):
 
     rows = [admit_and_load_cnf(path) for path in (plain, zipped, xz)]
     assert rows[0].clauses == rows[1].clauses == rows[2].clauses
+    assert rows[0].clauses == ((1, -2), (3, 4), (-1, -3, -4), ())
     assert rows[0].receipt.semantic_sha256 == rows[1].receipt.semantic_sha256
     assert rows[0].receipt.semantic_sha256 == rows[2].receipt.semantic_sha256
     assert rows[0].receipt.dimacs_sha256 == rows[1].receipt.dimacs_sha256
@@ -261,3 +262,5 @@ def test_replay_preserves_numeric_error_messages(tmp_path, token, message):
         competition_input._replay_clauses(source, receipt)
     suffix = "non-integer DIMACS token" if message == "non-integer" else "malformed integer token"
     assert str(caught.value) == f"line 2: {suffix}"
+    if message == "malformed integer":
+        assert caught.value.__cause__ is None

@@ -126,18 +126,14 @@ def _iter_clauses(path: Path, receipt: CNFAdmission, max_source_bytes: int) -> I
                 raise ValueError(f"line {line_number}: clause data precedes header")
 
             for token in stripped.split():
-                # Valid tokens take the C-level digit scan. Preserve the original
-                # error classification for malformed sign sequences on the cold path.
-                if not token.lstrip("+-").isdigit() and any(
-                    character not in "+-0123456789" for character in token
-                ):
-                    raise ValueError(f"line {line_number}: malformed integer token")
                 try:
                     literal = int(token, 10)
                 except ValueError as error:
-                    raise ValueError(
-                        f"line {line_number}: non-integer DIMACS token"
-                    ) from error
+                    if any(character not in "+-0123456789" for character in token):
+                        raise ValueError(f"line {line_number}: malformed integer token") from None
+                    raise ValueError(f"line {line_number}: non-integer DIMACS token") from error
+                if "_" in token:  # int accepts digit separators outside the DIMACS grammar.
+                    raise ValueError(f"line {line_number}: malformed integer token")
                 if literal:
                     if abs(literal) > declared_variables:
                         raise ValueError(
@@ -149,10 +145,11 @@ def _iter_clauses(path: Path, receipt: CNFAdmission, max_source_bytes: int) -> I
                     continue
                 row = tuple(current)
                 clauses_seen += 1
-                semantic.update(b" ".join(str(value).encode("ascii") for value in row))
                 if row:
-                    semantic.update(b" ")
-                semantic.update(b"0\n")
+                    semantic.update(" ".join(map(str, row)).encode("ascii"))
+                    semantic.update(b" 0\n")
+                else:
+                    semantic.update(b"0\n")
                 current = []
                 yield row
 
