@@ -474,12 +474,13 @@ def test_fresh_proofs_require_explicit_checker_exit_and_success_token(tmp_path, 
     assert digest(archive / "evidence-sha256.json") == pin and not marker.exists()
 
 
-@pytest.mark.parametrize("option,env,success,exit_code,proof", [
-    ("--lrat-checker", "LRAT_CHECK", "c VERIFIED", 0, b"5 2 0 1 2 0\n6 0 5 3 4 0\n"),
-    ("--lrat-trim-checker", "LRAT_TRIM", "s VERIFIED", 20,
+@pytest.mark.parametrize("option,env,proof_format,success,exit_code,proof", [
+    ("--lrat-checker", "LRAT_CHECK", "LRAT", "c VERIFIED", 0, b"5 2 0 1 2 0\n6 0 5 3 4 0\n"),
+    ("--lrat-trim-checker", "LRAT_TRIM", "LRAT", "s VERIFIED", 20,
      b"a\x0a\x04\x00\x02\x04\x00a\x0c\x00\x0a\x06\x08\x00"),  # Same two LRAT additions in binary.
-], ids=("lrat-check", "lrat-trim"))
-def test_cli_rechecks_lrat_with_the_original_formula(tmp_path, capsys, option, env, success, exit_code, proof):
+    ("--dsr-checker", "DSR_TRIM", "DSR", "s VERIFIED UNSAT", 0, b"1 0\n0\n"),
+], ids=("lrat-check", "lrat-trim", "dsr-trim"))
+def test_cli_rechecks_proof_with_the_original_formula(tmp_path, capsys, option, env, proof_format, success, exit_code, proof):
     checker = os.environ.get(env)
     if not checker and env == "LRAT_CHECK" and os.environ.get("DRAT_TRIM"):
         drat = Path(os.environ["DRAT_TRIM"])
@@ -489,18 +490,18 @@ def test_cli_rechecks_lrat_with_the_original_formula(tmp_path, capsys, option, e
     cnf = "p cnf 2 4\n1 2 0\n-1 2 0\n1 -2 0\n-1 -2 0\n"
     code = (f"import sys; from pathlib import Path; Path(sys.argv[2]).write_bytes({proof!r}); "
             "print('s UNSATISFIABLE'); raise SystemExit(20)")
-    entry = fake_solver("lrat", code, proof_format="LRAT", proof_checker={
+    entry = fake_solver("solver", code, proof_format=proof_format, proof_checker={
         "command": [str(checker), "{cnf}", "{proof}"], "success_line": success,
         "accepted_exit_codes": [exit_code]})
     archive = make_campaign(tmp_path / "campaign", [("contradiction", cnf, "UNSAT")], [entry])
     assert cell_records(archive)[0]["status"] == "UNSAT_VERIFIED"
     capsys.readouterr()
     args = [str(archive), "--require-all-proofs", "--checker-memory-mib", "128"]
-    assert verifier.main([*args, option, f"lrat={checker}"]) == 0
+    assert verifier.main([*args, option, f"solver={checker}"]) == 0
     checks = json.loads(capsys.readouterr().out)["fresh_answer_checks"]
     assert checks["proofs_rechecked"] == 1
-    assert checks["trusted_checker_sha256"] == {"lrat": digest(Path(checker))}
-    assert verifier.main([*args, "--proof-checker", f"lrat={checker}"]) == 1
+    assert checks["trusted_checker_sha256"] == {"solver": digest(Path(checker))}
+    assert verifier.main([*args, "--proof-checker", f"solver={checker}"]) == 1
     assert "fresh proof check failed" in json.loads(capsys.readouterr().out)["error"]
 
 
@@ -508,6 +509,7 @@ def test_cli_rechecks_lrat_with_the_original_formula(tmp_path, capsys, option, e
     ("--proof-checker", "--lrat-checker"),
     ("--proof-checker", "--lrat-trim-checker"),
     ("--lrat-checker", "--lrat-trim-checker"),
+    ("--lrat-checker", "--dsr-checker"),
 ])
 def test_cli_rejects_two_checker_contracts_for_one_solver(tmp_path, capsys, first, second):
     checker = f"solver={sys.executable}"

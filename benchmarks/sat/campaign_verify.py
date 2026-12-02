@@ -824,6 +824,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="local lrat-check invoked as PATH CNF PROOF; requires exit 0 and exact 'c VERIFIED'")
     parser.add_argument("--lrat-trim-checker", action="append", default=[], metavar="SOLVER_ID=PATH",
                         help="local lrat-trim invoked as PATH CNF PROOF, requiring exit 20 and exact 's VERIFIED'")
+    parser.add_argument("--dsr-checker", action="append", default=[], metavar="SOLVER_ID=PATH",
+                        help="local dsr-trim checks CNF and DSR without writing LSR (exit 0, exact 's VERIFIED UNSAT')")
     parser.add_argument("--require-all-proofs", action="store_true", help="fail unless every verified UNSAT cell receives a fresh proof check")
     parser.add_argument("--checker-timeout", type=float, default=120)
     parser.add_argument("--checker-memory-mib", type=int, default=4096)
@@ -835,14 +837,17 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         checkers = {}
-        for values, label, success_line, exit_code in (
-            (args.proof_checker, "proof checkers", "s VERIFIED", 0),
-            (args.lrat_checker, "LRAT checkers", "c VERIFIED", 0),
-            (args.lrat_trim_checker, "lrat-trim checkers", "s VERIFIED", 20),
+        cnf_proof = ("{cnf}", "{proof}")
+        for values, label, arguments, success_line, exit_code in (
+            (args.proof_checker, "proof checkers", cnf_proof, "s VERIFIED", 0),
+            (args.lrat_checker, "LRAT checkers", cnf_proof, "c VERIFIED", 0),
+            (args.lrat_trim_checker, "lrat-trim checkers", cnf_proof, "s VERIFIED", 20),
+            (args.dsr_checker, "DSR checkers", (*cnf_proof, "/dev/null"), "s VERIFIED UNSAT", 0),
         ):
             for key, path in _mapping(values, label).items():
                 _require(key not in checkers, f"choose only one proof checker for {key}")
-                checkers[key] = TrustedProofChecker(path, success_line=success_line, accepted_exit_codes=(exit_code,))
+                checkers[key] = TrustedProofChecker(path, arguments=arguments, success_line=success_line,
+                                                    accepted_exit_codes=(exit_code,))
         result = verify_campaign(args.evidence, expected_manifest_sha256=args.expected_manifest_sha256,
                     original_sources=_mapping(args.original_source, "original sources"),
                     recheck_models=args.recheck_models,
