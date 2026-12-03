@@ -433,10 +433,12 @@ def _cells(root: Path, count: int) -> list[dict]:
     return result
 
 
-def _original_source(source: Path, instance: dict, receipt: dict, maximum_bytes: int) -> None:
+def _original_source(source: Path, instance: dict, receipt: dict | None, maximum_bytes: int) -> None:
     # This path comes exclusively from a caller-supplied mapping, never an archive.
     hash_error = f"explicit original source hash differs: {instance['id']}"
     _require(digest(source) == instance["sha256"], hash_error)
+    if receipt is None:
+        return  # Failed admissions have no accepted DIMACS to compare.
     read_limit = maximum_bytes + 1
     with _open_dimacs(source, source.stat().st_size, read_limit) as (decoded, _, original):
         while decoded.read(min(64 * 1024, read_limit - decoded.count)):
@@ -455,7 +457,8 @@ def _admissions(root: Path, config: dict, inventory: dict, archive: _Archive,
     _require(set(original_sources) <= {item["id"] for item in instances}, "explicit source mapping has unknown instance ids")
     receipts, seen, duplicates = {}, {}, []
     counts = {"admitted": 0, "reparsed_retained_inputs": 0, "uncompressed_sources_bound": 0,
-              "explicit_original_sources_rechecked": 0, "compressed_sources_not_available": 0}
+              "explicit_original_sources_rechecked": 0, "unadmitted_source_hashes_checked": 0,
+              "compressed_sources_not_available": 0}
     limit = config["maximum_dimacs_mib"] << 20
     for index, (instance, admission) in enumerate(zip(instances, admissions)):
         directory = root / "instances" / f"{index:05d}"
@@ -467,7 +470,11 @@ def _admissions(root: Path, config: dict, inventory: dict, archive: _Archive,
                     process["elapsed_seconds"] <= config["checker_timeout_seconds"] and
                     (directory / "admission.json").is_file())
         _same(admission.get("admitted"), accepted, "admission outcome")
+        source = Path(original_sources[instance["id"]]) if instance["id"] in original_sources else None
         if not accepted:
+            if source is not None:
+                _original_source(source, instance, None, limit)
+                counts["unadmitted_source_hashes_checked"] += 1
             continue
         receipt = _read_json(directory / "admission.json")
         fresh = archive.admission(directory / "input.cnf", limit)
@@ -481,8 +488,8 @@ def _admissions(root: Path, config: dict, inventory: dict, archive: _Archive,
             _same(receipt["dimacs_sha256"], instance["sha256"], "uncompressed original input hash")
             _same(receipt["dimacs_bytes"], receipt["original_source_bytes"], "uncompressed original input size")
             counts["uncompressed_sources_bound"] += 1
-        if instance["id"] in original_sources:
-            _original_source(Path(original_sources[instance["id"]]), instance, receipt, limit)
+        if source is not None:
+            _original_source(source, instance, receipt, limit)
             counts["explicit_original_sources_rechecked"] += 1
         elif compressed:
             counts["compressed_sources_not_available"] += 1
@@ -822,7 +829,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("evidence", type=Path)
     parser.add_argument("--expected-manifest-sha256", help="independently retained evidence-sha256.json digest")
     parser.add_argument("--original-source", action="append", default=[], metavar="INSTANCE_ID=PATH",
-                        help="explicit trusted local source file; archived source paths are never opened")
+                        help="check caller-supplied source bytes for any input and decoded bytes for admitted inputs")
     parser.add_argument("--recheck-models", action="store_true", help="fresh bounded model checks on temporary copies")
     parser.add_argument("--proof-checker", action="append", default=[], metavar="SOLVER_ID=PATH",
                         help="explicit local checker invoked as PATH CNF PROOF; requires exit 0 and exact 's VERIFIED'")

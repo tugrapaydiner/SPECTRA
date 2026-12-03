@@ -687,6 +687,19 @@ def test_explicit_original_source_mapping_checks_hash_and_decompressed_identity(
         verify_campaign(archive, original_sources={"positive": source})
 
 
+def test_explicit_original_source_is_checked_after_failed_admission(tmp_path, archive):
+    source = tmp_path / "source.cnf"
+    source.write_bytes(b"p cnf 1 1\n-1 0\n")
+    with pytest.raises(VerificationError, match="explicit original source hash differs: missing"):
+        verify_campaign(archive, original_sources={"missing": source})
+
+    source.write_bytes(b"p cnf 1 1\n1 0\n")
+    checks = verify_campaign(archive, original_sources={"missing": source})["input_checks"]
+    assert checks["unadmitted_source_hashes_checked"] == 1
+    assert checks["explicit_original_sources_rechecked"] == 0
+    assert checks["admitted"] == 1
+
+
 def test_cli_emits_rejection_and_nonzero_exit_for_incomplete_campaign(archive, capsys):
     cells = cell_records(archive)
     write_cells(archive, cells[:-1])
