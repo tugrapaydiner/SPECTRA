@@ -254,11 +254,18 @@ def _parse_dimacs(
                 tautological_clauses += 1
         else:
             long_clauses += 1
-            unique = set(current)
-            if len(unique) != length:
-                duplicate_clauses += 1
-            if 0 < positive_literals < length and any(-literal in unique for literal in unique):
-                tautological_clauses += 1
+            if length == 3:
+                a, b, c = current
+                if a == b or a == c or b == c:
+                    duplicate_clauses += 1
+                if 0 < positive_literals < 3 and (a == -b or a == -c or b == -c):
+                    tautological_clauses += 1
+            else:
+                unique = set(current)
+                if len(unique) != length:
+                    duplicate_clauses += 1
+                if 0 < positive_literals < length and any(-literal in unique for literal in unique):
+                    tautological_clauses += 1
         if positive_literals <= 1:
             horn_clauses += 1
         if length - positive_literals <= 1:
