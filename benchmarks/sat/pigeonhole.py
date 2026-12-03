@@ -5,6 +5,7 @@ from collections import defaultdict
 from io import BytesIO
 from itertools import combinations
 from pathlib import Path
+from typing import NamedTuple
 
 from benchmarks.sat.competition_input import admit_and_load_cnf
 from benchmarks.sat.lrat import LRATWriter, ProofLimit
@@ -197,6 +198,193 @@ def _implication_parents(first, missing, conflicts, remaining):
     return None, remaining
 
 
+def _clique_coloring(admitted):
+    receipt = admitted.receipt
+    vertices = receipt.maximum_clause_length
+    if (not 4 <= vertices <= 64 or admitted.nvars > 4096 or len(admitted.clauses) > 20_000
+            or receipt.binary_clauses < 2 * vertices * (vertices - 1)
+            or receipt.long_clauses < vertices * (vertices - 1)
+            or receipt.tautological_clauses or receipt.clauses_with_duplicate_literals):
+        return None
+    source = {tuple(sorted(row)): number for number, row in enumerate(admitted.clauses, 1)}
+    positions = [row for row in source if len(row) == vertices]
+    if not 4 <= len(positions) <= 16:
+        return None
+    choices = {v for row in positions for v in row}
+    if len({abs(v) for v in choices}) != vertices * len(positions):
+        return None
+
+    # A clique edge is implied by picking its two endpoints in different positions.
+    edges = {}
+    for row in source:
+        if len(row) == 3:
+            endpoints = [-v for v in row if -v in choices]
+            if len(endpoints) == 2:
+                edge = next(v for v in row if -v not in choices)
+                edges[tuple(sorted(endpoints))] = edge
+    edge_vars = {abs(edge) for edge in edges.values()}
+    reserved = edge_vars | {abs(v) for v in choices}
+    domains = [row for row in source if 3 <= len(row) < len(positions)
+               and all(abs(v) not in reserved for v in row)]
+    if len(domains) != vertices or len({len(row) for row in domains}) != 1:
+        return None
+    colors = len(domains[0])
+    if len({abs(v) for row in domains for v in row}) != vertices * colors:
+        return None
+    positions = positions[:colors + 1]
+
+    def align(anchor, row, prefix=()):
+        ordered = []
+        for a in anchor:
+            matches = [b for b in row if tuple(sorted((*prefix, -a, -b))) in source]
+            if len(matches) != 1:
+                return None
+            ordered.append(matches[0])
+        return ordered if len(set(ordered)) == len(ordered) else None
+
+    # Binary exclusions align the same vertex across the position rows.
+    aligned = [positions[0]]
+    for row in positions[1:]:
+        ordered = align(aligned[0], row)
+        if ordered is None:
+            return None
+        aligned.append(ordered)
+
+    owner = {v: i for i, row in enumerate(domains) for v in row}
+    incident = {}
+    for row in source:
+        if len(row) != 3:
+            continue
+        ends = [owner[-v] for v in row if -v in owner]
+        if len(ends) == 2 and ends[0] != ends[1]:
+            edge = -next(v for v in row if -v not in owner)
+            incident.setdefault(edge, set()).update(ends)
+
+    # The edges incident to a vertex share its color domain.
+    vertices_to_domains = [set(range(vertices)) for _ in range(vertices)]
+    for u, v in combinations(range(vertices), 2):
+        pair = tuple(sorted((aligned[0][u], aligned[1][v])))
+        link = edges.get(pair)
+        if link is None:
+            return None
+        endpoints = incident.get(link, ())
+        if len(endpoints) != 2:
+            return None
+        vertices_to_domains[u].intersection_update(endpoints)
+        vertices_to_domains[v].intersection_update(endpoints)
+    if any(len(item) != 1 for item in vertices_to_domains):
+        return None
+    order = [next(iter(item)) for item in vertices_to_domains]
+    if len(set(order)) != vertices:
+        return None
+    palette = [domains[order[0]]]
+    for v in range(1, vertices):
+        edge = edges[tuple(sorted((aligned[0][0], aligned[1][v])))]
+        ordered = align(palette[0], domains[order[v]], (-edge,))
+        if ordered is None:
+            return None
+        palette.append(ordered)
+    return source, aligned, palette, edges
+
+
+class _Conjunction(NamedTuple):
+    literal: int
+    introduce: int
+    implies_left: int
+    implies_right: int
+
+
+class _Disjunction(NamedTuple):
+    literal: int
+    expand: int
+    from_member: list[int]
+
+
+def _write_clique_coloring(writer, fresh, core):
+    source, positions, palette, edges = core
+    vertices, colors = len(palette), len(palette[0])
+    if vertices * (vertices - 1) // 2 * (len(positions) + colors + 1) > writer.remaining_rows:
+        raise ProofLimit
+    add = writer.add
+
+    def conjunction(a, b):
+        nonlocal fresh
+        fresh += 1
+        intro = add([fresh, -a, -b])
+        return _Conjunction(fresh, intro, add([-fresh, a], [-intro]), add([-fresh, b], [-intro]))
+
+    def disjunction(members):
+        nonlocal fresh
+        fresh += 1
+        cover = add([-fresh, *members])
+        return _Disjunction(fresh, cover, [add([fresh, -v], [-cover]) for v in members])
+
+    def reason(*literals):
+        return source[tuple(sorted(literals))]
+
+    # A selected vertex has a color. Each witness identifies one such vertex and color.
+    chosen = [disjunction(column) for column in zip(*positions)]
+    witness = [[conjunction(chosen[v].literal, r) for r in row] for v, row in enumerate(palette)]
+    vertex_has_color = [add([-chosen[v].literal, *(w.literal for w in row)],
+                   [*(w.introduce for w in row), reason(*palette[v])]) for v, row in enumerate(witness)]
+    incompatible = {}
+    for u, v in combinations(range(vertices), 2):
+        edge = edges[tuple(sorted((positions[0][u], positions[1][v])))]
+        by_position = []
+        for i, row in enumerate(positions):
+            q = row[u]
+            hints = [reason(-q, -other[v]) if i == j else reason(edge, -q, -other[v])
+                     for j, other in enumerate(positions)]
+            by_position.append(add([-q, -chosen[v].literal, edge], [*hints, chosen[v].expand]))
+        adjacent = add([-chosen[u].literal, -chosen[v].literal, edge], [*by_position, chosen[u].expand])
+        for h, (left, right) in enumerate(zip(witness[u], witness[v])):
+            forbid = reason(-edge, -palette[u][h], -palette[v][h])
+            incompatible[u, v, h] = add([-left.literal, -right.literal], [
+                left.implies_left, right.implies_left, adjacent, left.implies_right, right.implies_right, forbid])
+
+    cells, covers, locations, color_has_witness = [], [], [], []
+    for i, row in enumerate(positions):
+        cell, at_vertex, uses_witness, membership = [], [], [], []
+        for h in range(colors):
+            terms = [conjunction(q, witness[v][h].literal) for v, q in enumerate(row)]
+            colored = disjunction([t.literal for t in terms])
+            cell.append(colored.literal)
+            membership.append((colored, terms))
+            uses_witness.append(add([-colored.literal, *(w[h].literal for w in witness)],
+                                    [*(t.implies_right for t in terms), colored.expand]))
+            locations_for_color = []
+            for v, q in enumerate(row):
+                # Once this color's witness is fixed, every other vertex is excluded.
+                hints = []
+                for u, t in enumerate(terms):
+                    if u == v:
+                        hints.append(t.implies_left)
+                    else:
+                        hints.extend((incompatible[min(u, v), max(u, v), h], t.implies_right))
+                locations_for_color.append(add([-colored.literal, -witness[v][h].literal, q],
+                                               [*hints, colored.expand]))
+            at_vertex.append(locations_for_color)
+        by_vertex = []
+        for v, q in enumerate(row):
+            hints = [chosen[v].from_member[i]]
+            for colored, terms in membership:
+                hints.extend((colored.from_member[v], terms[v].introduce))
+            by_vertex.append(add([-q, *cell], [*hints, vertex_has_color[v]]))
+        covers.append(add(cell, [*by_vertex, reason(*row)]))
+        cells.append(cell)
+        locations.append(at_vertex)
+        color_has_witness.append(uses_witness)
+
+    mutex = {}
+    for i, j in combinations(range(len(positions)), 2):
+        for h, (a, b) in enumerate(zip(cells[i], cells[j])):
+            by_vertex = [add([-a, -b, -witness[v][h].literal],
+                             [locations[i][h][v], locations[j][h][v], reason(-positions[i][v], -positions[j][v])])
+                         for v in range(vertices)]
+            mutex[i, j, h] = add([-a, -b], [*by_vertex, color_has_witness[i][h]])
+    _reduce_pigeonhole(writer, fresh, cells, covers, mutex)
+
+
 def _pattern(bits, value):
     return [v if value & (1 << bit) else -v for bit, v in enumerate(bits)]
 
@@ -291,13 +479,19 @@ def write_admitted_pigeonhole_proof(admitted, proof, max_rows, max_literals, max
         return False
     core = _find_core(admitted.nvars, admitted.clauses)
     direct = _find_direct_core(admitted) if core is None else None
-    if core is None and direct is None:
+    coloring = _clique_coloring(admitted) if core is None and direct is None else None
+    if core is None and direct is None and coloring is None:
         return False
     with BytesIO() as buffer:
         writer = LRATWriter(buffer, len(admitted.clauses), min(max_rows, 100_000),
                             min(max_literals, 1_000_000), min(max_bytes, 8 << 20))
         try:
-            if core is None:
+            if coloring is not None:
+                try:
+                    _write_clique_coloring(writer, admitted.nvars, coloring)
+                except KeyError:
+                    return False  # A partial encoding may omit a required original clause.
+            elif core is None:
                 cells, covers, mutex = direct
                 for (p, q, h), reason in mutex.items():
                     if isinstance(reason, list):

@@ -428,6 +428,58 @@ def test_model_checker_handles_admitted_comment_syntax(tmp_path):
     assert (tmp_path / "complete.model").is_file()
 
 
+def test_pigeonhole_proof_checks_clique_colors_against_original_clauses(tmp_path):
+    from itertools import combinations, count, permutations
+    from random import Random
+    import subprocess
+    from benchmarks.sat.pigeonhole import write_pigeonhole_proof
+
+    ids = count(1)
+    vertices = range(5)
+    edges = {pair: next(ids) for pair in combinations(vertices, 2)}
+    positions = [[next(ids) for _ in vertices] for _ in range(4)]
+    colors = [[next(ids) for _ in range(3)] for _ in vertices]
+    nvars = next(ids) - 1
+    rows = list(map(tuple, positions + colors))
+    for group in [*positions, *zip(*positions)]:
+        rows.extend((-a, -b) for a, b in combinations(group, 2))
+    for (u, v), edge in edges.items():
+        rows.extend((edge, -p[u], -q[v]) for p, q in permutations(positions, 2))
+        rows.extend((-edge, -a, -b) for a, b in zip(colors[u], colors[v]))
+
+    omitted = (-edges[0, 1], -colors[0][0], -colors[1][0])
+    partial = [row for row in rows if row != omitted]
+    chosen = {row[i] for i, row in enumerate(positions)}
+    chosen.update(edges[pair] for pair in combinations(range(4), 2))
+    chosen.update(colors[v][h] for v, h in enumerate((0, 0, 1, 2, 0)))
+    assert all(any((abs(v) in chosen) == (v > 0) for v in row) for row in partial)
+
+    rng = Random(19)
+    renaming = [i if i % 2 else -i for i in range(1, nvars + 1)]
+    rng.shuffle(renaming)
+    source, proof = tmp_path / "input.cnf", tmp_path / "proof.lrat"
+
+    def write_input(clauses):
+        lines = []
+        for row in clauses:
+            renamed = [renaming[abs(v) - 1] * (1 if v > 0 else -1) for v in row]
+            rng.shuffle(renamed)
+            lines.append(" ".join(map(str, renamed)) + " 0\n")
+        rng.shuffle(lines)
+        source.write_text(f"p cnf {nvars} {len(lines)}\n" + "".join(lines), encoding="ascii")
+
+    write_input(partial)
+    assert not write_pigeonhole_proof(source, proof, 1 << 20) and not proof.exists()
+    write_input(rows)
+    assert not write_pigeonhole_proof(source, proof, 100) and not proof.exists()
+    assert write_pigeonhole_proof(source, proof, 1 << 20)
+    for variable, success in (("LRAT_CHECK", b"c VERIFIED"), ("LRAT_TRIM", b"s VERIFIED")):
+        checker = os.environ.get(variable)
+        if checker:
+            result = subprocess.run([checker, str(source), str(proof)], capture_output=True, timeout=10)
+            assert result.returncode in (0, 20) and success in result.stdout.splitlines()
+
+
 def test_pigeonhole_worker_requires_a_complete_bounded_certificate(tmp_path, capsys):
     from benchmarks.sat.campaign import main
 
