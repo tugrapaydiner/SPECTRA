@@ -677,10 +677,16 @@ def native_worker(args: argparse.Namespace) -> int:
     if ordered is None and structural_status is None and domain_budget:
         search_started = time.perf_counter()
         candidate, work = runtime._find_domain_model(admitted.nvars, admitted.clauses, domain_budget)
+        model_kind = "finite-domain"
+        if candidate is None and work < domain_budget and admitted.receipt.unit_clauses >= 4:
+            from benchmarks.sat.multiplier import find_multiplier_model
+            candidate, extra = find_multiplier_model(admitted, domain_budget - work)
+            work += extra
+            model_kind = "multiplier"
         search_stats.update(domain_work=work, max_domain_work=domain_budget,
                             domain_seconds=time.perf_counter() - search_started)
         if candidate is not None:
-            strategy, structural_status = "finite-domain", 10
+            strategy, structural_status = model_kind, 10
             search_stats["strategy"] = strategy
     if ordered is not None:
         model, stats, native_elapsed = ordered

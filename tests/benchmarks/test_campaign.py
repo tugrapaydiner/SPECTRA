@@ -1071,6 +1071,59 @@ def test_native_worker_repairs_after_cdcl_budget(
     assert not proof.exists()
 
 
+def _two_bit_multiplier(target):
+    from itertools import combinations, product
+
+    rows = [(-9,)]
+    for a, b, out in ((1, 3, 5), (1, 4, 6), (2, 3, 7), (2, 4, 8)):
+        rows.extend(((-out, a), (-out, b), (out, -a, -b)))
+    for a, b, c, total, carry in ((6, 7, 9, 10, 11), (8, 11, 9, 12, 13)):
+        for x, y in combinations((a, b, c), 2):
+            rows.extend(((-x, -y, carry), (x, y, -carry)))
+        for bits in product((False, True), repeat=4):
+            if sum(bits) % 2:
+                rows.append(tuple(-v if bit else v for v, bit in zip((a, b, c, total), bits)))
+    rows.extend((v if target & (1 << i) else -v,) for i, v in enumerate((5, 10, 12, 13)))
+    names = (0, -7, 10, -3, 6, -9, 1, -2, 11, 13, -8, -4, 5, -12)
+    return [tuple(names[abs(v)] if v > 0 else -names[-v] for v in reversed(row))
+            for row in reversed(rows)]
+
+
+@pytest.mark.parametrize("target,solvable", [(0, True), (6, True), (7, False), (9, True)])
+def test_multiplier_models_satisfy_every_original_clause(tmp_path, target, solvable):
+    from benchmarks.sat.competition_input import admit_and_load_cnf
+    from benchmarks.sat.multiplier import find_multiplier_model
+    from spectra.sat.drat import write_dimacs
+
+    rows = _two_bit_multiplier(target)
+    admitted = admit_and_load_cnf(write_dimacs(tmp_path / "input.cnf", 13, rows))
+    assert find_multiplier_model(admitted, 1) == (None, 0)
+    model, work = find_multiplier_model(admitted, 100_000)
+    assert 0 < work <= 100_000
+    assert (model is not None) == solvable
+    if model is not None:
+        assert len(model) == 13
+        assert all(any(model[abs(v) - 1] == (v > 0) for v in row) for row in rows)
+
+
+def test_native_worker_checks_multiplier_model(tmp_path, preprocessed_native_libraries, capsys):
+    from benchmarks.sat.campaign import main
+    from spectra.sat.drat import write_dimacs
+
+    rows = _two_bit_multiplier(6)
+    cnf = write_dimacs(tmp_path / "input.cnf", 13, rows)
+    proof, stats = tmp_path / "proof", tmp_path / "stats"
+    assert main(["native", "--lrat", "--library", str(preprocessed_native_libraries[0]),
+                 "--cnf", str(cnf), "--proof", str(proof), "--stats", str(stats),
+                 "--max-conflicts", "0", "--max-domain-work", "100000"]) == 10
+    witness = tmp_path / "witness"
+    witness.write_text(capsys.readouterr().out)
+    check_model(cnf, witness, tmp_path / "complete.model")
+    assert json.loads(capsys.readouterr().out)["checked_clauses"] == len(rows)
+    assert json.loads(stats.read_text())["strategy"] == "multiplier"
+    assert not proof.exists()
+
+
 def test_finite_domain_search_preserves_original_assignments(preprocessed_native_libraries):
     from itertools import product
     from spectra.sat.native_cdcl import NativeCDCLRuntime
