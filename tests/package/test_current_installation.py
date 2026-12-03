@@ -2,6 +2,9 @@
 import importlib.util
 import io
 from pathlib import Path
+import shutil
+import subprocess
+import sys
 import tarfile
 import zipfile
 
@@ -39,8 +42,8 @@ def test_refuses_ambiguous_or_stale_build(kind, tmp_path):
 
 
 @pytest.mark.parametrize("change", [
-    None, "research_test", "private_doc", "model", "changed", "missing_source",
-    "missing_guide", "duplicate", "symlink", "hardlink", "escape", "backslash",
+    None, "research_test", "private_doc", "unlisted_example", "wildcard_docs", "model",
+    "changed", "missing_source", "missing_guide", "duplicate", "symlink", "hardlink", "escape", "backslash",
     "wrong_root", "metadata", "missing_metadata", "oversized_metadata",
 ])
 def test_source_archive_has_only_selected_matching_files(tmp_path, change):
@@ -48,7 +51,8 @@ def test_source_archive_has_only_selected_matching_files(tmp_path, change):
     files = {f"{name}/__init__.py": b'"""Synthetic package."""\n'
              for name in module.SOURCE_PACKAGES}
     files.update({
-        "MANIFEST.in": b"include README.md docs/API.md assets/readme/chart-data.json\n",
+        "MANIFEST.in": (b"include README.md docs/API.md assets/readme/chart-data.json\n"
+                        b"include examples/tiny.cnf\n"),
         "pyproject.toml": b'[project]\nname = "spectra"\nversion = "1.2.3"\n',
         "README.md": b"# Fixture\n", "docs/API.md": b"# Public guide\n",
         "assets/readme/chart-data.json": b"{}\n", "examples/tiny.cnf": b"p cnf 0 0\n",
@@ -57,13 +61,23 @@ def test_source_archive_has_only_selected_matching_files(tmp_path, change):
         target = source / name
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(raw)
-    (source / "docs/internal.md").write_text("Synthetic private note, not selected.\n")
+    unselected = {"docs/internal.md": b"# Local fixture\n"}
+    if change in (None, "unlisted_example"):
+        unselected["examples/extra.cnf"] = b"p cnf 0 0\n"
+    for name, raw in unselected.items():
+        (source / name).write_bytes(raw)
     expected_count = len(files)
     files["PKG-INFO"] = b"Metadata-Version: 2.4\nName: spectra\nVersion: 1.2.3\n"
     extra = {"research_test": "tests/test_probe.py", "private_doc": "docs/internal.md",
-             "model": "spectra/weights.pt", "escape": "../escape", "backslash": "dir\\file"}
+             "unlisted_example": "examples/extra.cnf", "model": "spectra/weights.pt",
+             "escape": "../escape", "backslash": "dir\\file"}
     if change in extra:
-        files[extra[change]] = b"synthetic fixture"
+        name = extra[change]
+        files[name] = unselected.get(name, b"synthetic fixture")
+    elif change == "wildcard_docs":
+        files["MANIFEST.in"] = files["MANIFEST.in"].replace(b"docs/API.md", b"docs/*.md")
+        (source / "MANIFEST.in").write_bytes(files["MANIFEST.in"])
+        files["docs/internal.md"] = unselected["docs/internal.md"]
     elif change == "changed":
         files["spectra/__init__.py"] = b"changed bytes\n"
     elif change == "missing_source":
@@ -97,3 +111,29 @@ def test_source_archive_has_only_selected_matching_files(tmp_path, change):
     else:
         assert module.verify_sdist(path, source, "1.2.3") == {
             "matched_sdist_files": expected_count, "sdist_identity": "PASS"}
+
+def test_build_drops_unlisted_files_from_cached_sources(tmp_path):
+    pytest.importorskip("setuptools", minversion="77.0.3")
+    source = tmp_path / "source"
+    source.mkdir()
+    for name in ("MANIFEST.in", "pyproject.toml", "LICENSE", "README.md"):
+        shutil.copyfile(ROOT / name, source / name)
+    public = ("spectra/__init__.py", "docs/cli.md", "examples/tiny.cnf")
+    private = ("docs/draft.md", "examples/draft.cnf", "local/run.json", "notes.txt")
+    for name in public + private:
+        path = source / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+    cache = source / "spectra.egg-info" / "SOURCES.txt"
+    cache.parent.mkdir()
+    cache.write_text("\n".join(private) + "\n", encoding="utf-8")
+    dist = tmp_path / "dist"
+    dist.mkdir()
+    build = "import sys; from setuptools.build_meta import build_sdist; build_sdist(sys.argv[1])"
+    subprocess.run([sys.executable, "-B", "-c", build, str(dist)], cwd=source,
+                   capture_output=True, text=True, check=True, timeout=60)
+    archive, = dist.glob("*.tar.gz")
+    with tarfile.open(archive) as tar:
+        files = {entry.name.split("/", 1)[1] for entry in tar if entry.isfile()}
+    assert set(public) <= files
+    assert files.isdisjoint(private)

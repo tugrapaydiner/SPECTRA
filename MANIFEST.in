@@ -1,7 +1,13 @@
+global-exclude *
+include MANIFEST.in pyproject.toml
 include LICENSE README.md CHANGELOG.md CONTRIBUTING.md SECURITY.md
-recursive-include examples *.cnf
+recursive-include spectra *.py
 recursive-include spectra/_native *.cpp *.hpp
-include docs/*.md
-prune tests
-prune benchmarks
-prune scripts
+recursive-include spectra/migration *.cpp
+recursive-include spectra/sat *.cpp
+include examples/tiny.cnf
+include docs/cli.md docs/cnf.md docs/development.md docs/exact.md
+include docs/migration.md docs/sat.md docs/svm.md
+include spectra.egg-info/PKG-INFO spectra.egg-info/SOURCES.txt
+include spectra.egg-info/dependency_links.txt spectra.egg-info/entry_points.txt
+include spectra.egg-info/requires.txt spectra.egg-info/top_level.txt

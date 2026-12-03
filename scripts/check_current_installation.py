@@ -105,26 +105,25 @@ def verify_sdist(path: Path, source_root: Path = ROOT, expected_version: str = _
     if path.name != prefix + ".tar.gz":
         raise ValueError("expected the current SPECTRA source archive")
     expected = source_files(source_root)
-    selected = [source_root / name for name in ("MANIFEST.in", "pyproject.toml")]
-    selected.extend((source_root / "examples").rglob("*.cnf"))
-    # Public documents and figures are explicitly selected by MANIFEST.in.
-    for line in (source_root / "MANIFEST.in").read_text(encoding="utf-8").splitlines():
-        fields = line.split()
-        if fields and fields[0] == "include":
-            for pattern in fields[1:]:
-                selected.extend(source_root.glob(pattern))
-    for item in selected:
-        if item.is_symlink() or not item.resolve().is_relative_to(source_root.resolve()):
-            raise ValueError("linked or escaping distribution source")
-        if not item.is_file():
-            raise ValueError("distribution source must be a file")
-        expected[item.relative_to(source_root).as_posix()] = item.read_bytes()
     generated = {"PKG-INFO", "setup.cfg"} | {
         "spectra.egg-info/" + name for name in (
             "PKG-INFO", "SOURCES.txt", "dependency_links.txt", "entry_points.txt",
             "requires.txt", "top_level.txt", "zip-safe", "not-zip-safe",
         )
     }
+    selected = {"MANIFEST.in", "pyproject.toml"}
+    # The manifest names the examples and documents shipped with the package.
+    for line in (source_root / "MANIFEST.in").read_text(encoding="utf-8").splitlines():
+        fields = line.split()
+        if fields and fields[0] == "include":
+            selected.update(fields[1:])
+    for name in sorted(selected - generated):
+        item = source_root / name
+        if item.is_symlink() or not item.resolve().is_relative_to(source_root.resolve()):
+            raise ValueError("linked or escaping distribution source")
+        if not item.is_file():
+            raise ValueError("distribution source must be a file")
+        expected[item.relative_to(source_root).as_posix()] = item.read_bytes()
     seen = set()
     with tarfile.open(path, "r:gz") as archive:
         for member in archive:
