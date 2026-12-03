@@ -208,6 +208,142 @@ std::vector<ParityStep> plan_parity_proof(std::vector<ParityEquation> live,
   return {};
 }
 
+using ColorRelations = std::map<std::pair<int, int>, std::array<unsigned char, 8>>;
+constexpr std::size_t max_color_groups = 1024;
+
+std::vector<int> color_clique_decisions(const std::vector<std::array<int, 3>> &groups,
+                                        const std::vector<unsigned> &domains,
+                                        const ColorRelations &forbidden) {
+  using Neighbors = std::bitset<max_color_groups>;
+  std::vector<Neighbors> edges(groups.size());
+  Neighbors candidates;
+  for (const auto &[pair, table] : forbidden) {
+    const auto [a, b] = pair;
+    if (a > b || !domains[a] || !domains[b]) continue;
+    unsigned covered = 0;
+    for (int value = 0; value < 8; ++value) {
+      if (!(domains[a] & (1u << value))) continue;
+      const unsigned blocked = table[value] & domains[b];
+      if (!blocked || (blocked & (blocked - 1)) || (covered & blocked)) {
+        covered = 0;
+        break;
+      }
+      covered |= blocked;
+    }
+    if (covered == domains[b]) {  // Each color forbids exactly one distinct neighbor color.
+      edges[a].set(b);
+      edges[b].set(a);
+      candidates.set(a);
+      candidates.set(b);
+    }
+  }
+  std::vector<int> decisions, clique, colors;
+  unsigned root_value = 0;
+  while (candidates.any()) {
+    int next = -1;
+    std::pair<std::size_t, std::size_t> best{};
+    for (std::size_t v = 0; v < groups.size(); ++v) {
+      if (!candidates[v]) continue;
+      const auto rank = std::make_pair((edges[v] & candidates).count(), edges[v].count());
+      if (next < 0 || rank > best) {
+        next = static_cast<int>(v);
+        best = rank;
+      }
+    }
+    const unsigned root_domain = domains[clique.empty() ? next : clique.front()];
+    while (root_value < 8 && !(root_domain & (1u << root_value))) ++root_value;
+    if (root_value == 8) break;
+    unsigned options = domains[next];
+    for (std::size_t i = 0; i < clique.size(); ++i)
+      options &= ~static_cast<unsigned>(forbidden.at({clique[i], next})[colors[i]]);
+    const unsigned preferred = clique.empty() ? (1u << root_value)
+        : forbidden.at({clique.front(), next})[root_value] & domains[next];
+    if (options & preferred) options &= preferred;
+    if (!options) break;
+    int value = 0;
+    while (!(options & (1u << value))) ++value;
+    for (int bit = 0; bit < 3; ++bit) {
+      const int var = groups[next][bit];
+      decisions.push_back((value & (1 << bit)) ? var : -var);
+    }
+    clique.push_back(next);
+    colors.push_back(value);
+    candidates &= edges[next];
+    ++root_value;
+  }
+  return decisions;
+}
+
+std::vector<int> encoded_color_decisions(int nvars, const std::vector<Clause> &clauses) {
+  if (nvars < 6 || nvars > 4096 || clauses.size() > 32768) return {};
+  bool binary = false, six = false;
+  for (const Clause &clause : clauses) {
+    if (clause.lits.size() == 2) binary = true;
+    else if (clause.lits.size() == 6) six = true;
+    else return {};
+  }
+  if (!binary || !six) return {};
+
+  // Three bits for one vertex occur in exactly the same six-literal clauses.
+  std::vector<std::vector<int>> occurrences(nvars + 1);
+  for (std::size_t i = 0; i < clauses.size(); ++i) {
+    if (clauses[i].lits.size() == 6)
+      for (int lit : clauses[i].lits) occurrences[std::abs(lit)].push_back(static_cast<int>(i));
+  }
+  std::map<std::vector<int>, std::vector<int>> classes;
+  for (int v = 1; v <= nvars; ++v)
+    if (!occurrences[v].empty()) classes[std::move(occurrences[v])].push_back(v);
+  std::vector<std::array<int, 3>> groups;
+  for (const auto &entry : classes) {
+    const auto &vars = entry.second;
+    if (vars.size() == 3) groups.push_back({vars[0], vars[1], vars[2]});
+  }
+  if (groups.size() < 2 || groups.size() > max_color_groups) return {};
+  std::sort(groups.begin(), groups.end());
+  std::vector<int> group(nvars + 1, -1);
+  std::vector<unsigned> bit(nvars + 1), domains(groups.size(), 255);
+  for (std::size_t g = 0; g < groups.size(); ++g) {
+    for (int j = 0; j < 3; ++j) {
+      group[groups[g][j]] = static_cast<int>(g);
+      bit[groups[g][j]] = 1u << j;
+    }
+  }
+  ColorRelations forbidden;
+  for (const Clause &clause : clauses) {
+    const auto &row = clause.lits;
+    const int first = std::abs(row[0]), a = group[first];
+    if (a < 0) continue;
+    if (row.size() == 2) {
+      const int second = std::abs(row[1]);
+      if (group[second] != a) continue;
+      const unsigned mask = bit[first] | bit[second];
+      const unsigned pattern = (row[0] < 0 ? bit[first] : 0u) | (row[1] < 0 ? bit[second] : 0u);
+      for (unsigned v = 0; v < 8; ++v)
+        if ((v & mask) == pattern) domains[a] &= ~(1u << v);
+    } else {
+      int b = -1;
+      unsigned left = 0, right = 0;
+      for (int lit : row) {
+        const int var = std::abs(lit), g = group[var];
+        if (g == a) {
+          if (lit < 0) left |= bit[var];
+        } else if (g >= 0 && (b < 0 || b == g)) {
+          b = g;
+          if (lit < 0) right |= bit[var];
+        } else {
+          b = -1;
+          break;
+        }
+      }
+      if (b >= 0) {
+        forbidden[{a, b}][left] |= static_cast<unsigned char>(1u << right);
+        forbidden[{b, a}][right] |= static_cast<unsigned char>(1u << left);
+      }
+    }
+  }
+  return color_clique_decisions(groups, domains, forbidden);
+}
+
 struct Solver {
   int nvars;
   std::pmr::monotonic_buffer_resource owned_literals;  // Shared lifetime for normalized and learned rows.
@@ -825,6 +961,7 @@ struct Solver {
     }
 
     int next_positive = has_choice_clauses() ? 1 : 0;
+    auto color_hints = next_positive ? std::vector<int>{} : encoded_color_decisions(nvars, clauses);
     RestartHistory restart_history;
     std::uint64_t next_reduction = 512;
     std::uint64_t reduction_span = 512;
@@ -868,17 +1005,27 @@ struct Solver {
         continue;
       }
 
-      int var;
-      if (next_positive) {
+      int var, sign = 1;
+      int preferred = 0;
+      const auto pending = std::find_if(color_hints.begin(), color_hints.end(),
+          [this](int lit) { return literal_value(lit) <= 0; });
+      if (pending != color_hints.end()) {
+        if (literal_value(*pending) < 0) color_hints.clear();  // Propagation rejected this prefix.
+        else preferred = *pending;  // Retry ordinary decisions after a backjump or restart.
+      }
+      if (preferred) {
+        var = variable(preferred);
+        sign = preferred < 0 ? -1 : 1;
+      } else if (next_positive) {
         while (next_positive <= nvars && (values[next_positive] || !occurs[next_positive])) ++next_positive;
         var = next_positive <= nvars ? next_positive++ : 0;
       } else {
         var = choose_variable();
+        sign = phases[static_cast<std::size_t>(var)] >= 0 ? 1 : -1;
       }
       if (!var) return 10;  // All variables occurring in clauses have been assigned.
       trail_limits.push_back(static_cast<int>(trail.size()));
       ++stats.decisions;
-      const int sign = next_positive || phases[static_cast<std::size_t>(var)] >= 0 ? 1 : -1;
       if (!enqueue(sign * var, -1)) throw std::logic_error("decision assignment failed");
     }
   }

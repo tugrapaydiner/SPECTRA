@@ -607,6 +607,38 @@ def test_native_conflicting_choices_produce_an_original_proof(runtime):
     assert verify_direct_native_result(12, clauses, result)
 
 
+def _binary_color_clique(size):
+    groups = [tuple(range(3 * v + 1, 3 * v + 4)) for v in range(size)]
+    clauses = [(-g[1], -g[2]) for g in groups]  # Codes 6 and 7 are unavailable.
+    for left, right in combinations(groups, 2):
+        for color in range(6):
+            clauses.append(tuple(
+                -var if color & (1 << bit) else var
+                for vertex in (left, right) for bit, var in enumerate(vertex)
+            ))
+    return clauses
+
+
+def test_native_binary_color_clique_can_solve_without_conflicts(runtime):
+    clauses = _binary_color_clique(6)
+    result = solve_cnf_native(runtime, 18, clauses, max_conflicts=0)
+    assert result.status == "SAT_VERIFIED" and result.stats.conflicts == 0
+    assert verify_direct_native_result(18, clauses, result)
+
+
+@pytest.mark.parametrize("size,extra,status", [
+    (6, [(1, 4), (1, -4)], "SAT_VERIFIED"),
+    (7, [], "UNSAT_VERIFIED"),
+], ids=["conflicting-preference", "insufficient-colors"])
+def test_native_color_preferences_preserve_original_answers(runtime, size, extra, status):
+    clauses = _binary_color_clique(size) + extra
+    result = solve_cnf_native(runtime, 3 * size, clauses)
+    assert result.status == status and result.stats.conflicts > 0
+    assert verify_direct_native_result(3 * size, clauses, result)
+    if extra:
+        assert result.model[0]
+
+
 def test_direct_native_budget_is_unknown(runtime):
     clauses = all_blocking_clauses(5)
     result = solve_cnf_native(runtime, 5, clauses, max_conflicts=0)
