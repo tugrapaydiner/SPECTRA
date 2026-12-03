@@ -247,14 +247,18 @@ def _parse_dimacs(
             unit_clauses += 1
         elif length == 2:
             binary_clauses += 1
+            left, right = current
+            if left == right:
+                duplicate_clauses += 1
+            elif left == -right:
+                tautological_clauses += 1
         else:
             long_clauses += 1
-
-        unique = set(current)
-        if len(unique) != length:
-            duplicate_clauses += 1
-        if 0 < positive_literals < length and any(-literal in unique for literal in unique):
-            tautological_clauses += 1
+            unique = set(current)
+            if len(unique) != length:
+                duplicate_clauses += 1
+            if 0 < positive_literals < length and any(-literal in unique for literal in unique):
+                tautological_clauses += 1
         if positive_literals <= 1:
             horn_clauses += 1
         if length - positive_literals <= 1:
