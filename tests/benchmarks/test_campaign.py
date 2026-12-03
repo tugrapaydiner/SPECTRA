@@ -1124,6 +1124,61 @@ def test_native_worker_checks_multiplier_model(tmp_path, preprocessed_native_lib
     assert not proof.exists()
 
 
+def _guarded_schedule(allow_break):
+    from itertools import combinations
+
+    rows = []
+    for team in range(3):
+        for day in range(2):
+            a = 1 + 3 * team + day
+            guard = 10 + 2 * team + day
+            rows.extend(((guard, a, a + 1), (guard, -a, -a - 1)))
+            if not allow_break or team < 2:
+                rows.append((-guard,))
+    event = 15
+    for u, v in combinations(range(3), 2):
+        choices = []
+        for day in range(3):
+            for sign in (-1, 1):
+                event += 1
+                choices.append(event)
+                rows.extend(((-event, sign * (1 + 3 * u + day)),
+                             (-event, -sign * (1 + 3 * v + day))))
+        rows.append(tuple(choices))
+    return event, rows
+
+
+@pytest.mark.parametrize("allow_break", [False, True])
+def test_guarded_schedule_uses_only_originally_valid_answers(
+        tmp_path, preprocessed_native_libraries, capsys, allow_break):
+    import subprocess
+
+    from benchmarks.sat.campaign import main
+    from spectra.sat.drat import write_dimacs
+
+    nvars, rows = _guarded_schedule(allow_break)
+    cnf = write_dimacs(tmp_path / "input.cnf", nvars, rows)
+    proof, stats = tmp_path / "proof.lrat", tmp_path / "stats"
+    code = main(["native", "--lrat", "--library", str(preprocessed_native_libraries[0]),
+                 "--cnf", str(cnf), "--proof", str(proof), "--stats", str(stats),
+                 "--max-conflicts", "5000", "--max-learned-literals", "10000", "--max-domain-work", "0"])
+    answer = capsys.readouterr().out
+    receipt = json.loads(stats.read_text())
+    assert receipt["projection_stats"]["conflicts"] <= receipt["stats"]["conflicts"]
+    if allow_break:
+        assert code == 10 and not proof.exists()
+        witness = tmp_path / "witness"
+        witness.write_text(answer)
+        check_model(cnf, witness, tmp_path / "complete.model")
+    else:
+        assert code == 20 and receipt["strategy"] == "alternating-chains"
+        assert proof.read_text().splitlines()[-1].split()[1] == "0"
+        for variable, token in (("LRAT_CHECK", b"c VERIFIED"), ("LRAT_TRIM", b"s VERIFIED")):
+            if checker := os.environ.get(variable):
+                run = subprocess.run([checker, cnf, proof], capture_output=True, timeout=10)
+                assert run.returncode in (0, 20) and token in run.stdout.splitlines()
+
+
 def test_finite_domain_search_preserves_original_assignments(preprocessed_native_libraries):
     from itertools import product
     from spectra.sat.native_cdcl import NativeCDCLRuntime

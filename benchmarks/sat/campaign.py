@@ -688,6 +688,21 @@ def native_worker(args: argparse.Namespace) -> int:
         if candidate is not None:
             strategy, structural_status = model_kind, 10
             search_stats["strategy"] = strategy
+    conflicts, learned_literals = args.max_conflicts, args.max_learned_literals
+    projection = None
+    if (ordered is None and structural_status is None and lrat and binary_library is None
+            and admitted.receipt.unit_clauses):
+        from benchmarks.sat.alternating import try_alternating_proof
+        projection_started = time.perf_counter()
+        projection = try_alternating_proof(admitted, args.proof, limits, runtime, conflicts, learned_literals)
+        structural_seconds += time.perf_counter() - projection_started
+        if projection is not None:
+            proved, used, elapsed = projection
+            search_stats.update(projection_stats=asdict(used), projection_native_seconds=elapsed)
+            conflicts -= used.conflicts
+            learned_literals -= used.learned_literals
+            if proved:
+                strategy, structural_status = "alternating-chains", 20
     if ordered is not None:
         model, stats, native_elapsed = ordered
         status, proof, strategy = 10, None, "ordered-choices"
@@ -695,9 +710,9 @@ def native_worker(args: argparse.Namespace) -> int:
                     "strategy": strategy, "proof_generation_included_in_solve": False}
     elif structural_status is not None:
         status, model, proof = structural_status, candidate if candidate is not None else (), None
-        stats = NativeStats(0, 0, 0, 0, 0, 0, 0, 0)
-        native_elapsed = search_stats.get("domain_seconds", 0.0)
-        metadata = {"backend_called": False, "proof_generation_included_in_solve": False}
+        stats = projection[1] if projection is not None else NativeStats(0, 0, 0, 0, 0, 0, 0, 0)
+        native_elapsed = projection[2] if projection is not None else search_stats.get("domain_seconds", 0.0)
+        metadata = {"backend_called": projection is not None, "proof_generation_included_in_solve": False}
         if status == 0:
             metadata["proof_budget_reason"] = "LRAT certificate limit"
     elif binary_library is None:
@@ -706,10 +721,14 @@ def native_worker(args: argparse.Namespace) -> int:
         literals, offsets = _pack_cnf(admitted.nvars, admitted.clauses)[1:]
         packed_at = time.perf_counter()
         status, model, proof, stats = runtime._solve_buffers(
-            admitted.nvars, literals, offsets, args.max_conflicts, args.max_learned_literals)
+            admitted.nvars, literals, offsets, conflicts, learned_literals)
         finished = time.perf_counter()
         del literals, offsets
         native_elapsed = finished - solver_started
+        if projection is not None:
+            used = projection[1]
+            stats = NativeStats(**{name: value + getattr(used, name) for name, value in asdict(stats).items()})
+            native_elapsed += projection[2]
         metadata = {"canonical_input_seconds": packed_at - solver_started,
                     "native_call_seconds": finished - packed_at}
     else:
