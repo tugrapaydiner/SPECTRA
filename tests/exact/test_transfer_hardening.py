@@ -159,6 +159,9 @@ def test_dimacs_transfer_checks_original_edges(tmp_path):
         blob = hashlib.sha1(f'blob {len(data)}\0'.encode() + data).hexdigest()
         return transfer.GraphSource(name, 3, 2, len(data), blob)
 
+    with pytest.raises(ValueError, match=r'3 vertices and 2 edges .*registered 3 vertices and 3 edges'):
+        transfer.acquire(identity(raw)._replace(edges=3), source_dir, tmp_path)
+
     graph = transfer.acquire(identity(raw), source_dir, opened)
     assert graph.edges == ((0, 1), (1, 2))
     problem = ExactProblem.create(3, 3, graph.edges, (5, 6, 5))

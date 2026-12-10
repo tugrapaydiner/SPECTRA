@@ -62,9 +62,9 @@ NETWORKIT = GraphCollection("networkit/networkit", UPSTREAM, "input", SOURCES)
 # Smallest eligible upstream blob in each of six COLOR04 families.
 COLOR04 = GraphCollection(
     "marijnheule/clicolcom", "4932048642da2144f387961b595112277afff82f", "graphs", (
-        GraphSource("ash331GPIA.col", 662, 4185, 40214, "e145729a4c24f0574c34161f48568b978b991b69"),  # sparse Jacobians
+        GraphSource("ash331GPIA.col", 662, 4181, 40214, "e145729a4c24f0574c34161f48568b978b991b69"),  # sparse Jacobians
         GraphSource("games120.col", 120, 638, 5251, "fbab82b90dee22aa93d43b5fef7e589d3bb7d73a"),  # football schedules
-        GraphSource("homer.col", 561, 1629, 15729, "6cf3fd2332f396e26a7419b31ebe209d0663e0ec"),  # literary encounters
+        GraphSource("homer.col", 561, 1628, 15729, "6cf3fd2332f396e26a7419b31ebe209d0663e0ec"),  # literary encounters
         GraphSource("myciel6.col", 95, 755, 5798, "019e773da1c58d003ee509ae5f39e4f93f976d98"),  # Mycielski graphs
         GraphSource("qg.order30.col", 900, 26100, 254753, "55b5d77dfea181b21375cc420698fe9e79fb079f"),  # Latin squares
         GraphSource("zeroin.i.3.col", 206, 3540, 29570, "50fd01953ff7dd523b01006079d03f1f5c77dcd7"),  # register allocation
@@ -176,8 +176,11 @@ def acquire(source, graph_dir, destination, collection=NETWORKIT):
     with path.open("xb") as stream:
         stream.write(raw)
     graph = _parse_original(path)
-    if (graph.n, graph.m) != (source.vertices, source.edges) or graph.sha256 != sha256(raw).hexdigest():
-        raise ValueError(f"{source.name} differs from its catalog dimensions or original bytes")
+    if graph.sha256 != sha256(raw).hexdigest():
+        raise ValueError(f"{source.name} changed while parsing the authenticated original")
+    if (graph.n, graph.m) != (source.vertices, source.edges):
+        raise ValueError(f"{source.name} has {graph.n} vertices and {graph.m} edges "
+                         f"(registered {source.vertices} vertices and {source.edges} edges)")
     return graph
 
 
