@@ -1,5 +1,6 @@
 """Pre-freeze transport/provenance contracts; no held-out data are generated."""
 from pathlib import Path
+import hashlib
 import json
 import struct
 import sys
@@ -7,6 +8,7 @@ import sysconfig
 
 import pytest
 
+from benchmarks.exact import cases
 from spectra.exact import ExactProblem
 from spectra.exact import (ExactRuntime, build_exact_runtime, pack_session_packet,
                     unpack_session_packet)
@@ -18,6 +20,22 @@ def runtime(tmp_path_factory):
     explicit = os.environ.get('SPECTRA_EXACT_LIBRARY')
     path = Path(explicit) if explicit else build_exact_runtime(tmp_path_factory.mktemp('transfer-native'))
     return ExactRuntime(path)
+
+
+def test_benchmark_case_reads_a_small_file_with_a_large_limit(tmp_path, monkeypatch):
+    case = cases.synthetic_cases(count=1, n=4)[0]
+    payload = case.payload()
+    path = tmp_path / "case.json"
+    path.write_bytes(payload)
+    expected = case, hashlib.sha256(payload).hexdigest()
+
+    for limit in (len(payload), sys.maxsize - 1):
+        monkeypatch.setattr(cases, "MAX_INPUT_BYTES", limit)
+        assert cases.load_case(path) == expected
+
+    monkeypatch.setattr(cases, "MAX_INPUT_BYTES", len(payload) - 1)
+    with pytest.raises(ValueError):
+        cases.load_case(path)
 
 
 @pytest.mark.parametrize('kind', ['reverse', 'duplicate', 'unsorted'])

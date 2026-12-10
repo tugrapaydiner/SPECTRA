@@ -8,6 +8,7 @@ from pathlib import Path
 import random
 from typing import Any
 
+from spectra._json import read_bounded
 from spectra.exact import ExactProblem
 
 SCHEMA = 'spectra.compiled_query.case.v1'
@@ -68,8 +69,7 @@ class Case:
 
 
 def load_case(path: Path) -> tuple[Case, str]:
-    with Path(path).open('rb') as stream:
-        payload = stream.read(MAX_INPUT_BYTES + 1)
+    payload = read_bounded(path, max_bytes=MAX_INPUT_BYTES)
     return Case.decode(payload), digest(payload)
 
 
