@@ -349,6 +349,7 @@ struct ObserverSessionPacket {
 struct Answer {bool sat=true;std::vector<uint8_t> labels,certificate;W visits=0,arcs=0;};
 struct Index {
     U n,k,nc=0,bad=NIL;bool condensed,sparse,routed;W cap;W full_arcs=0;
+    W max_proof_bytes=20;  // Edgeless inputs can only produce the one-vertex empty-domain proof.
     const char* auto_reason="explicit_mode";
     std::vector<W> masks;
     std::vector<uint8_t> lo,hi,base;
@@ -373,6 +374,15 @@ struct Index {
         // therefore produces exactly the same two ordered adjacencies as a
         // global arc sort, with no duplicates.
         full_arcs=arcs.size();original=CSR(2*n,arcs);CSR reverse(2*n,arcs,true);
+        if(!p.edges.empty()) {
+            max_proof_bytes=32;  // A 16-byte header and two paths of at most two literals each.
+            for(U v=0;v<2*n;++v) {
+                if(original.off[v]!=original.off[v+1] && reverse.off[v]!=reverse.off[v+1]) {
+                    max_proof_bytes=20+16*W(n);  // A literal can be internal to a longer path.
+                    break;
+                }
+            }
+        }
 #if defined(SPECTRA_EXACT_VALIDATE_LINEAR_CSR)
         // Diagnostic builds only: compare actual native arrays, not a model of
         // them, with the previous sorted construction on every admitted graph.
@@ -818,13 +828,11 @@ BankResult run_edgeless_rows(const SolverSessionPacket& solver_rows,
             || solver_rows.pins!=observer_rows.total)
         throw std::logic_error("edgeless solver and observer geometry differs");
     U n=solver_rows.n,count=solver_rows.count,pins=solver_rows.pins;
-              W per_row=25+17*W(n);
+    W per_row=W(n)+25;
     if(count && per_row>(UINT64_MAX-16)/W(count))
         throw Resource("edgeless SCQ2 output bound overflows");
     W output_bound=16+per_row*W(count);
-    W initial=16+(W(n)+25)*W(count);
-    if(output_bound>std::numeric_limits<size_t>::max()
-            || initial>std::numeric_limits<size_t>::max())
+    if(output_bound>std::numeric_limits<size_t>::max())
         throw Resource("edgeless SCQ2 output exceeds platform size");
     // Keep the same conservative admission envelope as the general
     // exact service. The fast path may allocate less, but callers must
@@ -837,7 +845,7 @@ BankResult run_edgeless_rows(const SolverSessionPacket& solver_rows,
         throw Resource("edgeless bank solve/verify/output admission exceeds cap");
 
     BankResult result;
-    result.output.reserve(static_cast<size_t>(initial));
+    result.output.reserve(static_cast<size_t>(output_bound));
     result.output.insert(result.output.end(),{'S','C','Q','2'});
     word(result.output,n);qword(result.output,count);
     std::vector<uint8_t> base(n);
@@ -953,7 +961,7 @@ BankResult run_rows(Index& solver,Observer& observer,const SolverRows& solver_ro
     if(count!=observer_rows.query_count() || pins!=observer_rows.pin_count())
         throw std::logic_error("independent request parsers disagree");
     W retained=solver.bytes()+observer.bytes();
-    W per_row=25+17*W(solver.n);
+    W per_row=5+W(solver.n)+solver.max_proof_bytes;
     W output_bound=16+per_row*W(count);
     // Covers parsed request copies, up to 64 complete answers, bit-lane state,
     // proof replay scratch, vector metadata, and output serialization. Python

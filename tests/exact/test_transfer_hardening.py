@@ -11,7 +11,7 @@ import pytest
 from benchmarks.exact import cases
 from spectra.exact import ExactProblem
 from spectra.exact import (ExactRuntime, build_exact_runtime, pack_session_packet,
-                    unpack_session_packet)
+                    unpack_session_packet, verify_session_output)
 
 
 @pytest.fixture(scope='module')
@@ -97,3 +97,17 @@ def test_output_handoff_admission_is_native(runtime):
     cap = envelope + 2048*(n+1) + 64*(2*count) + 64*count + len(packet) + (1 << 20)
     with pytest.raises(MemoryError, match='admission'):
         runtime._module.solve_session_packet(packet, 3, cap)
+
+
+@pytest.mark.parametrize('mode', ('auto', 'route'))
+@pytest.mark.parametrize('connected', (False, True), ids=('edgeless', 'one-hop'))
+def test_short_proof_banks_fit_the_output_budget(runtime, mode, connected):
+    n = 128
+    edges = tuple((v, v + 1) for v in range(n - 1)) if connected else ()
+    masks = tuple(5 if v % 2 == 0 else 6 for v in range(n))
+    problem = ExactProblem.create(n, 3, edges, masks)
+    queries = ((), ((0, 4), (1, 4)), ((0, 1), (0, 4)), ((1, 4),)) * 64
+    packet = pack_session_packet(problem, queries)
+    answer = runtime.solve_session_packet(packet, mode=mode, max_bytes=1 << 20)
+    assert answer.unsat_count == (128 if connected else 64)
+    assert verify_session_output(packet, answer.output)
