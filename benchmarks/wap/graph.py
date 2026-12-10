@@ -62,6 +62,15 @@ class GraphFormatError(ValueError):
 
 def parse_dimacs_col(path: str | Path, *, name: str | None = None) -> Graph:
     """Parse a simple undirected DIMACS ``.col`` graph strictly and deterministically."""
+    return _parse_graph(path, name, pace=False)
+
+
+def parse_pace_gr(path: str | Path, *, name: str | None = None) -> Graph:
+    """Read the simple undirected subset of the PACE treewidth graph format."""
+    return _parse_graph(path, name, pace=True)
+
+
+def _parse_graph(path: str | Path, name: str | None, *, pace: bool) -> Graph:
     source = Path(path).resolve()
     raw = source.read_bytes()
     text = raw.decode("utf-8", errors="strict")
@@ -69,26 +78,33 @@ def parse_dimacs_col(path: str | Path, *, name: str | None = None) -> Graph:
     declared_m: int | None = None
     edge_set: set[tuple[int, int]] = set()
 
+    headers = {"tw"} if pace else {"edge", "edges", "col"}
+    comments = ("c",) if pace else ("c", "#", "%")
     for lineno, raw_line in enumerate(text.splitlines(), start=1):
         line = raw_line.strip()
-        if not line or line[0] in {"c", "#", "%"}:
+        if not line or line.startswith(comments):
             continue
         fields = line.split()
-        tag = fields[0].lower()
+        tag = fields[0] if pace else fields[0].lower()
+        if pace and not all(part.isascii() and part.isdecimal() for part in fields[-2:]):
+            raise GraphFormatError(f"expected decimal integers at {lineno}")
         if tag == "p":
             if declared_n is not None:
                 raise GraphFormatError(f"duplicate problem line at {lineno}")
-            if len(fields) != 4 or fields[1].lower() not in {"edge", "edges", "col"}:
+            if len(fields) != 4 or (fields[1] if pace else fields[1].lower()) not in headers:
                 raise GraphFormatError(f"unsupported problem line at {lineno}: {line!r}")
             declared_n, declared_m = int(fields[2]), int(fields[3])
             if declared_n < 0 or declared_m < 0:
                 raise GraphFormatError("negative graph dimensions")
             continue
-        if tag not in {"e", "a"} or len(fields) != 3:
+        if pace:
+            if len(fields) != 2:
+                raise GraphFormatError(f"expected an endpoint pair at {lineno}")
+        elif tag not in {"e", "a"} or len(fields) != 3:
             raise GraphFormatError(f"unsupported record at {lineno}: {line!r}")
         if declared_n is None:
             raise GraphFormatError(f"edge before problem line at {lineno}")
-        u, v = int(fields[1]) - 1, int(fields[2]) - 1
+        u, v = int(fields[-2]) - 1, int(fields[-1]) - 1
         if not (0 <= u < declared_n and 0 <= v < declared_n):
             raise GraphFormatError(f"endpoint outside 1..{declared_n} at {lineno}")
         if u == v:
@@ -104,14 +120,15 @@ def parse_dimacs_col(path: str | Path, *, name: str | None = None) -> Graph:
         raise GraphFormatError(f"declared {declared_m} edges but parsed {len(edge_set)}")
 
     adjacency = [set() for _ in range(declared_n)]
-    for u, v in sorted(edge_set):
+    edges = tuple(sorted(edge_set))
+    for u, v in edges:
         adjacency[u].add(v)
         adjacency[v].add(u)
     return Graph(
         name=name or source.name,
         path=source,
         n=declared_n,
-        edges=tuple(sorted(edge_set)),
+        edges=edges,
         adjacency=tuple(frozenset(neighbors) for neighbors in adjacency),
         sha256=sha256(raw).hexdigest(),
     )

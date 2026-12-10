@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import random
 import sys
 from pathlib import Path
+
+import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 MODULE = ROOT / "benchmarks" / "wap" / "graph.py"
@@ -97,3 +100,28 @@ def test_invalid_weighted_overlap_is_rejected():
         assert "shares colors" in str(error)
     else:
         raise AssertionError("overlapping quotient colors were accepted")
+
+
+def test_pace_graph_preserves_original_edges_and_isolated_vertices(tmp_path):
+    payload = b"c sample\np tw 5 2\n4 2\nc middle\n1 4\n"
+    path = tmp_path / "sample.gr"
+    path.write_bytes(payload)
+    graph = core.parse_pace_gr(path)
+    assert graph.name == path.name
+    assert graph.sha256 == hashlib.sha256(payload).hexdigest()
+    assert graph.n == 5 and graph.edges == ((0, 3), (1, 3))
+    assert graph.adjacency == ({3}, {3}, set(), {0, 1}, set())
+    with pytest.raises(core.GraphFormatError):
+        core.parse_dimacs_col(path)
+
+
+@pytest.mark.parametrize("source", [
+    "p edge 2 1\ne 1 2", "p tw 2 1\ne 1 2", "p tw 2 1\n1 1",
+    "p tw 2 2\n1 2\n2 1", "p tw 2 1\n1 3", "p tw 2 2\n1 2",
+    "1 2\np tw 2 1", "p tw 2 0\np tw 2 0", "p tw 2 1\n0_1 2",
+])
+def test_pace_graph_rejects_malformed_or_nonsimple_inputs(tmp_path, source):
+    path = tmp_path / "invalid.gr"
+    path.write_text(source, encoding="utf-8")
+    with pytest.raises(core.GraphFormatError):
+        core.parse_pace_gr(path)
