@@ -33,27 +33,28 @@ def _sha_json(value: object) -> str:
 def deterministic_dsatur(graph: Graph) -> tuple[int, ...]:
     """Deterministic DSATUR with saturation, degree, then vertex-id ordering."""
     colors = [-1] * graph.n
-    saturation = [set() for _ in range(graph.n)]
+    saturation = [0] * graph.n
     degree = [len(row) for row in graph.adjacency]
-    version = [0] * graph.n
-    heap = [(0, -degree[v], v, 0) for v in range(graph.n)]
+    heap = [(0, -degree[v], v) for v in range(graph.n)]
     heapq.heapify(heap)
     for _ in range(graph.n):
         while True:
-            negative_saturation, _negative_degree, vertex, observed = heapq.heappop(heap)
-            if (colors[vertex] < 0 and observed == version[vertex]
-                    and -negative_saturation == len(saturation[vertex])):
+            priority, _, vertex = heapq.heappop(heap)
+            used = saturation[vertex]
+            if colors[vertex] < 0 and -priority == used.bit_count():
                 break
-        color = 0
-        while color in saturation[vertex]:
-            color += 1
-        colors[vertex] = color
+        color_bit = (used + 1) & ~used  # First colour missing from the neighbour mask.
+        colors[vertex] = color_bit.bit_length() - 1
         for neighbor in graph.adjacency[vertex]:
-            if colors[neighbor] < 0 and color not in saturation[neighbor]:
-                saturation[neighbor].add(color)
-                version[neighbor] += 1
-                heapq.heappush(heap, (-len(saturation[neighbor]), -degree[neighbor],
-                                      neighbor, version[neighbor]))
+            mask = saturation[neighbor]
+            if colors[neighbor] < 0 and not mask & color_bit:
+                mask |= color_bit
+                saturation[neighbor] = mask
+                heapq.heappush(heap, (-mask.bit_count(), -degree[neighbor], neighbor))
+        if len(heap) > 2 * graph.n:  # Discard obsolete priorities on dense graphs.
+            heap = [(-saturation[v].bit_count(), -degree[v], v)
+                    for v in range(graph.n) if colors[v] < 0]
+            heapq.heapify(heap)
     result = tuple(colors)
     verify_coloring(graph, result, max(result, default=-1) + 1)
     return result

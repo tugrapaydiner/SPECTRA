@@ -40,6 +40,12 @@ def test_all_five_vertex_graphs_preserve_a_proper_dsatur_model():
         assert any(sat_formula(5,clauses,assumptions))
 
 
+def test_dsatur_keeps_degree_and_vertex_order_beyond_64_colors():
+    edges = (*combinations(range(70), 2), (1, 70), (2, 71))
+    # The leaves give vertices 1 and 2 first choice in the clique.
+    assert deterministic_dsatur(graph(72, edges)) == (2, 0, 1, *range(3, 70), 1, 0)
+
+
 def test_compact_formula_matches_original_list_relation_randomly():
     rng=random.Random(441901)
     for _ in range(500):
