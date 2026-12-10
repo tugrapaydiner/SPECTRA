@@ -57,7 +57,7 @@ class CriticalCliqueQuotient:
 
 
 class GraphFormatError(ValueError):
-    """Raised when an input graph violates the strict DIMACS contract."""
+    """Raised when an input graph violates the declared graph format."""
 
 
 def parse_dimacs_col(path: str | Path, *, name: str | None = None) -> Graph:
@@ -68,6 +68,56 @@ def parse_dimacs_col(path: str | Path, *, name: str | None = None) -> Graph:
 def parse_pace_gr(path: str | Path, *, name: str | None = None) -> Graph:
     """Read the simple undirected subset of the PACE treewidth graph format."""
     return _parse_graph(path, name, pace=True)
+
+
+def parse_metis_graph(path: str | Path, *, name: str | None = None) -> Graph:
+    """Read a simple, undirected METIS graph with unweighted adjacency rows."""
+    source = Path(path).resolve()
+    digest = sha256()
+    adjacency: list[frozenset[int]] = []
+    n = m = None
+    incidences = 0
+    with source.open("rb") as stream:
+        for lineno, line in enumerate(stream, 1):
+            digest.update(line)
+            if line.lstrip().startswith(b"%"):
+                continue
+            fields = line.split()
+            if not all(field.isdigit() for field in fields):
+                raise GraphFormatError(f"expected decimal integers at {lineno}")
+            try:
+                values = list(map(int, fields))
+            except ValueError as error:
+                raise GraphFormatError(f"integer too large at {lineno}") from error
+            if n is None:
+                if len(values) not in (2, 3, 4) or values[2:] not in ([], [0], [0, 1]):
+                    raise GraphFormatError(f"expected an unweighted METIS header at {lineno}")
+                n, m = values[:2]
+                if m > n * (n - 1) // 2:
+                    raise GraphFormatError("too many edges for a simple graph")
+                continue
+            vertex = len(adjacency)
+            if vertex >= n:
+                raise GraphFormatError(f"extra vertex row at {lineno}")
+            neighbors = frozenset(value - 1 for value in values)
+            if len(neighbors) != len(values) or vertex in neighbors:
+                raise GraphFormatError(f"duplicate neighbor or self-loop at {lineno}")
+            if any(u < 0 or u >= n for u in neighbors):
+                raise GraphFormatError(f"neighbor outside 1..{n} at {lineno}")
+            incidences += len(neighbors)
+            if incidences > 2 * m:
+                raise GraphFormatError("more adjacencies than declared")
+            adjacency.append(neighbors)  # A blank row represents an isolated vertex.
+    if n is None or len(adjacency) != n or incidences != 2 * m:
+        raise GraphFormatError("METIS dimensions do not match the adjacency rows")
+    edges = []
+    for v, neighbors in enumerate(adjacency):
+        for u in sorted(neighbors):
+            if v not in adjacency[u]:
+                raise GraphFormatError(f"missing reverse adjacency between {v + 1} and {u + 1}")
+            if v < u:
+                edges.append((v, u))
+    return Graph(name or source.name, source, n, tuple(edges), tuple(adjacency), digest.hexdigest())
 
 
 def _parse_graph(path: str | Path, name: str | None, *, pace: bool) -> Graph:

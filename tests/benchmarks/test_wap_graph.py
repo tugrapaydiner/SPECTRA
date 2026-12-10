@@ -125,3 +125,27 @@ def test_pace_graph_rejects_malformed_or_nonsimple_inputs(tmp_path, source):
     path.write_text(source, encoding="utf-8")
     with pytest.raises(core.GraphFormatError):
         core.parse_pace_gr(path)
+
+
+@pytest.mark.parametrize("header", [b"5 2", b"5 2 000", b"5 2 0 1"])
+def test_metis_graph_preserves_blank_vertices_and_original_bytes(tmp_path, header):
+    payload = b"% sample\r\n" + header + b"\r\n4\r\n4\r\n\r\n% middle\r\n2 1\r\n\r\n"
+    path = tmp_path / "sample.graph"
+    path.write_bytes(payload)
+    graph = core.parse_metis_graph(path, name="sample")
+    assert graph.name == "sample" and graph.path == path
+    assert graph.sha256 == hashlib.sha256(payload).hexdigest()
+    assert graph.n == 5 and graph.edges == ((0, 3), (1, 3))
+    assert graph.adjacency == ({3}, {3}, set(), {0, 1}, set())
+
+
+@pytest.mark.parametrize("payload", [
+    b"2 1\n2\n\n", b"3 1\n2\n3\n\n", b"2 1\n2 2\n1\n", b"1 1\n1\n",
+    b"2 1\n3\n1\n", b"2 0\n\n", b"1 0\n\n\n", b"2 1 001\n2 1\n1 1\n",
+    b"2 1 000 2\n2\n1\n", b"2 1\n+2\n1\n", b"% missing header\n",
+])
+def test_metis_graph_rejects_invalid_adjacencies(tmp_path, payload):
+    path = tmp_path / "invalid.graph"
+    path.write_bytes(payload)
+    with pytest.raises(core.GraphFormatError):
+        core.parse_metis_graph(path)
