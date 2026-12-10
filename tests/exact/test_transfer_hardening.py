@@ -137,6 +137,12 @@ def test_graph_transfer_queries_have_original_witnesses(tmp_path):
             assert all(allowed == problem.masks[v] ^ trap for v, allowed in query)
     assert len(trapped) == 512
 
+    raw = path.read_bytes() + b' \t\n% end\n\n'
+    path.write_bytes(raw)
+    blob = hashlib.sha1(f'blob {len(raw)}\0'.encode() + raw).hexdigest()
+    source = transfer.GraphSource(path.name, n, len(edges), len(raw), blob)
+    transfer._check_original(path, source, problem, queries)
+
 
 def test_graph_transfer_order_is_position_balanced():
     from benchmarks.exact import graph_transfer as transfer

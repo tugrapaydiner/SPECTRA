@@ -98,7 +98,9 @@ def parse_metis_graph(path: str | Path, *, name: str | None = None) -> Graph:
                 continue
             vertex = len(adjacency)
             if vertex >= n:
-                raise GraphFormatError(f"extra vertex row at {lineno}")
+                if values:
+                    raise GraphFormatError(f"extra vertex row at {lineno}")
+                continue
             neighbors = frozenset(value - 1 for value in values)
             if len(neighbors) != len(values) or vertex in neighbors:
                 raise GraphFormatError(f"duplicate neighbor or self-loop at {lineno}")

@@ -274,7 +274,7 @@ def _check_original(path, source, problem, queries):
         vertices = [int(word) for word in next(rows)]
         if len(vertices) != len(expected) or set(vertices) != expected:
             raise ValueError("packet edge differs from original adjacency")
-    if next(rows, None) is not None or len(queries) != len(set(queries)):
+    if any(rows) or len(queries) != len(set(queries)):
         raise ValueError("extra vertex row or repeated query")
     trapped = set()
     for index, query in enumerate(queries):
