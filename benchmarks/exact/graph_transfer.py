@@ -1,0 +1,423 @@
+"""Compare five first-use, proof-carrying exact services on pinned METIS graphs."""
+from __future__ import annotations
+
+import argparse
+import gc
+from hashlib import sha1, sha256
+import json
+import math
+from pathlib import Path
+import platform
+import random
+import statistics
+import sys
+import time
+from typing import NamedTuple
+from urllib.request import urlopen
+import zipfile
+
+from spectra._json import read_bounded
+from spectra.exact import (
+    EXACT_API_VERSION, EXACT_NATIVE_ABI, ExactProblem, ExactRuntime,
+    build_exact_runtime, decode_certified_output, pack_session_packet,
+    unpack_session_packet, verify_session_output,
+)
+from benchmarks.exact.cadical_exact import (
+    CADICAL_COMMIT, CadicalExactRuntime, build_cadical_exact_runtime,
+)
+from benchmarks.exact.direct_twosat import Direct2SATRuntime, build_direct_twosat_runtime
+from benchmarks.wap.graph import Graph, parse_metis_graph, verify_coloring
+from benchmarks.wap.workload import deterministic_dsatur
+
+
+class GraphSource(NamedTuple):
+    name: str
+    vertices: int
+    edges: int
+    size: int
+    blob: str
+
+
+UPSTREAM = "e86c9683c1b69f397685ad16a564e3f5d6d007ae"
+# All cataloged unweighted, undirected METIS inputs within 9..16,384 vertices,
+# 512..262,144 edges and 1 MiB at the pinned NetworKit revision.
+SOURCES = (
+    GraphSource("PGPgiantcompo.graph", 10680, 24316, 249406, "0b6bba16a3a7b129750e0c6ffcc701c2824227da"),
+    GraphSource("celegans_metabolic.graph", 453, 2025, 16015, "a0ecee46e70cf328333f63710f54f9704a8c846b"),
+    GraphSource("hep-th.graph", 8361, 15751, 157814, "3c63891734d2b95e018b9f644f8cfdc773a175b5"),
+    GraphSource("jazz.graph", 198, 2742, 19445, "d2585a82c3abdd4ff01fd2ea099755fd53eaa223"),
+    GraphSource("polblogs.graph", 1490, 16715, 143808, "ad18dcc1e90e7ef8e8e6d68da531b36748a1d151"),
+    GraphSource("power.graph", 4941, 6594, 67968, "7be58cafff392a9eb662c73051726caa11589f9a"),
+)
+ARMS = ("spectra", "cadical", "direct_auto", "direct_dag", "direct_tile")
+COUNTS = (1, 8, 64, 1024)
+# Each SPECTRA/comparator pair bounds the geometric mean and maximum across the six graphs.
+LIMITS = {
+    1: ((.30, .50), (.85, 1.10)),
+    8: ((.25, .40), (.75, 1.00)),
+    64: ((.15, .25), (.50, .75)),
+    1024: ((.10, .20), (.35, .60)),
+}
+CAP = 64 << 20
+
+
+def _seed(text):
+    return int.from_bytes(sha256(text.encode()).digest()[:8], "big")
+
+
+def _recursive_largest_first(graph):
+    colors = [-1] * graph.n
+    pending = set(range(graph.n))
+    color = 0
+    while pending:
+        available = pending.copy()
+        blocked = set()
+        vertex = max(available, key=lambda v: (len(graph.adjacency[v] & pending), -v))
+        while True:
+            colors[vertex] = color
+            pending.remove(vertex)
+            available.remove(vertex)
+            neighbors = graph.adjacency[vertex] & available
+            blocked.update(neighbors)
+            available.difference_update(neighbors)
+            if not available:
+                break
+            vertex = max(available, key=lambda v: (
+                len(graph.adjacency[v] & blocked), -len(graph.adjacency[v] & available), -v,
+            ))
+        color += 1
+    return tuple(colors)
+
+
+def make_bank(graph: Graph):
+    if graph.n < 9 or graph.m < 512:
+        raise ValueError("the fixed query bank requires nine vertices and 512 distinct edges")
+    colors = deterministic_dsatur(graph)
+    if max(colors) >= 63:
+        colors = _recursive_largest_first(graph)
+    count = max(colors) + 1
+    if count > 63:
+        raise ValueError("witness exceeds the 63-color limit")
+    verify_coloring(graph, colors, count)
+    trap = 1 << count
+    masks = tuple((1 << color) | trap for color in colors)
+    problem = ExactProblem.create(graph.n, count + 1, graph.edges, masks)
+    rng = random.Random(0x6D4B1F29A7C3E850 ^ _seed(graph.name))
+    edges = list(graph.edges)
+    vertices = list(range(graph.n))
+    rng.shuffle(edges)
+    rng.shuffle(vertices)
+    queries = []
+    for index in range(512):
+        witness = {v: 1 << colors[v] for bit, v in enumerate(vertices[:9]) if index & (1 << bit)}
+        queries.append(tuple(sorted(witness.items())))
+        left, right = edges[index]
+        conflict = {v: 1 << colors[v] for bit, v in enumerate(vertices[:6]) if index & (1 << bit)}
+        conflict.update({left: trap, right: trap})
+        queries.append(tuple(sorted(conflict.items())))
+    if len(set(queries)) != 1024:
+        raise ValueError("repeated query in the frozen bank")
+    return problem, tuple(queries)
+
+
+class SourceIdentityError(ValueError):
+    """The supplied bytes do not authenticate the registered input."""
+
+
+def _authenticate(raw, source):
+    identity = sha1(f"blob {len(raw)}\0".encode() + raw).hexdigest()
+    if len(raw) != source.size or identity != source.blob:
+        raise SourceIdentityError(f"{source.name} differs from its pinned upstream object")
+
+
+def acquire(source, graph_dir, destination):
+    if graph_dir is None:
+        url = f"https://raw.githubusercontent.com/networkit/networkit/{UPSTREAM}/input/{source.name}"
+        with urlopen(url, timeout=30) as stream:
+            raw = stream.read(source.size + 1)
+    else:
+        try:
+            raw = read_bounded(graph_dir / source.name, max_bytes=source.size)
+        except ValueError as error:
+            raise SourceIdentityError(f"{source.name} exceeds the registered size") from error
+    _authenticate(raw, source)
+    path = destination / source.name
+    with path.open("xb") as stream:
+        stream.write(raw)
+    graph = parse_metis_graph(path)
+    if (graph.n, graph.m) != (source.vertices, source.edges) or graph.sha256 != sha256(raw).hexdigest():
+        raise ValueError(f"{source.name} differs from its catalog dimensions or original bytes")
+    return graph
+
+
+def execution_orders(name, count):
+    rng = random.Random(_seed(f"fresh-transfer/{name}/{count}"))
+    orders = []
+    for _ in range(6):
+        base = list(ARMS)
+        rng.shuffle(base)
+        orders.extend(base[shift:] + base[:shift] for shift in range(len(base)))
+    return orders
+
+
+def _verify_result(packet, output, n, count):
+    statuses = tuple(row[0] for row in decode_certified_output(output, n, count))
+    if statuses != tuple(int(i % 2 == 0) for i in range(count)) or not verify_session_output(packet, output):
+        raise ValueError("incorrect result or original-input certificate")
+
+
+def measure_cell(name, problem, queries, count, solvers, archive):
+    packet = pack_session_packet(problem, queries[:count])
+    members = {arm: set() for arm in ARMS}
+
+    def retain(payload, suffix):
+        member = sha256(payload).hexdigest() + suffix
+        try:
+            archive.getinfo(member)
+        except KeyError:
+            archive.writestr(member, payload)
+        return member
+
+    packet_member = retain(packet, ".sbc")
+    first = {}
+    for arm in ARMS:
+        result = solvers[arm](packet)
+        if arm == "cadical" and (result.info.get("cadical_commit") != CADICAL_COMMIT
+                                 or result.info.get("portable_unsat_certificate") is not True):
+            raise ValueError("CaDiCaL result lacks pinned proof provenance")
+        answer = result.output
+        _verify_result(packet, answer, problem.n, count)
+        first[arm] = answer
+        members[arm].add(retain(answer, ".scq"))
+
+    def sample(arm, batch):
+        elapsed = 0
+        for _ in range(batch):
+            start = time.perf_counter_ns()
+            output = solvers[arm](packet).output
+            elapsed += time.perf_counter_ns() - start
+            if output != first[arm]:
+                _verify_result(packet, output, problem.n, count)
+                members[arm].add(retain(output, ".scq"))
+        return elapsed / batch
+
+    for _ in range(3):
+        for arm in ARMS:
+            sample(arm, 1)
+    batches = {}
+    for arm in ARMS:
+        batch = 1
+        for _ in range(8):
+            duration = sample(arm, batch) * batch
+            if duration >= 5_000_000 or batch == 32:
+                break
+            batch = min(32, max(batch + 1, math.ceil(batch * 5_000_000 / max(1, duration))))
+        batches[arm] = batch
+    samples = {arm: [] for arm in ARMS}
+    orders = execution_orders(name, count)
+    for order in orders:
+        for arm in order:
+            samples[arm].append(sample(arm, batches[arm]))
+    return dict(name=name, count=count, packet=packet_member, outputs={arm: sorted(group) for arm, group in members.items()},
+                batches=batches, orders=orders, samples_ns=samples)
+
+
+def summarize(records, sources):
+    expected = [(source.name, count) for source in sources for count in COUNTS]
+    if [(row["name"], row["count"]) for row in records] != expected:
+        raise ValueError("incomplete field")
+    for row in records:
+        if row["orders"] != execution_orders(row["name"], row["count"]) or set(row["samples_ns"]) != set(ARMS):
+            raise ValueError("measurement schedule differs")
+        if (set(row["batches"]) != set(ARMS)
+                or any(type(batch) is not int or not 1 <= batch <= 32 for batch in row["batches"].values())):
+            raise ValueError("invalid calibration batches")
+        if any(len(samples) != 30 or not all(math.isfinite(x) and x > 0 for x in samples)
+               for samples in row["samples_ns"].values()):
+            raise ValueError("invalid timing samples")
+    summary = {}
+    for count in COUNTS:
+        ratios = {"cadical": [], "fastest_direct": []}
+        for row in records:
+            if row["count"] != count:
+                continue
+            medians = {arm: statistics.median(values) for arm, values in row["samples_ns"].items()}
+            direct = min(medians[arm] for arm in ARMS[2:])
+            ratios["cadical"].append(medians["spectra"] / medians["cadical"])
+            ratios["fastest_direct"].append(medians["spectra"] / direct)
+        summary[str(count)] = {}
+        for (key, values), (mean_limit, max_limit) in zip(ratios.items(), LIMITS[count]):
+            mean, maximum = statistics.geometric_mean(values), max(values)
+            summary[str(count)][key] = dict(geometric_mean=mean, maximum=maximum,
+                                            passed=mean <= mean_limit and maximum <= max_limit)
+    return summary
+
+
+def _check_original(path, source, problem, queries):
+    raw = read_bounded(path, max_bytes=source.size)
+    _authenticate(raw, source)
+    rows = (line.split() for line in raw.splitlines() if not line.lstrip().startswith(b"%"))
+    header = list(map(int, next(rows)))
+    if header[:2] != [problem.n, len(problem.edges)] or header[2:] not in ([], [0], [0, 1]):
+        raise ValueError("packet geometry differs from original graph")
+    neighbors = [set() for _ in range(problem.n)]
+    trap = 1 << (problem.palette - 1)
+    witness = tuple(mask ^ trap for mask in problem.masks)
+    if any(mask <= 0 or mask.bit_count() != 1 or mask & trap for mask in witness):
+        raise ValueError("invalid original witness domain")
+    for u, v in problem.edges:
+        if witness[u] == witness[v]:
+            raise ValueError("witness assigns adjacent vertices the same color")
+        neighbors[u].add(v + 1)
+        neighbors[v].add(u + 1)
+    for expected in neighbors:
+        vertices = [int(word) for word in next(rows)]
+        if len(vertices) != len(expected) or set(vertices) != expected:
+            raise ValueError("packet edge differs from original adjacency")
+    if next(rows, None) is not None or len(queries) != len(set(queries)):
+        raise ValueError("extra vertex row or repeated query")
+    trapped = set()
+    for index, query in enumerate(queries):
+        endpoints = [v for v, mask in query if mask == trap]
+        if any(mask != trap and mask != witness[v] for v, mask in query):
+            raise ValueError("restriction differs from the original witness")
+        if index % 2:
+            if len(endpoints) != 2 or endpoints[1] + 1 not in neighbors[endpoints[0]]:
+                raise ValueError("UNSAT request lacks an original trapped edge")
+            edge = tuple(sorted(endpoints))
+            if edge in trapped:
+                raise ValueError("repeated trapped edge")
+            trapped.add(edge)
+        elif endpoints:
+            raise ValueError("SAT request rejects the witness")
+
+
+def replay(work, sources=SOURCES):
+    with (work / "measurements.jsonl").open(encoding="utf-8") as stream:
+        records = [json.loads(line) for line in stream]
+    ratios = summarize(records, sources)
+    lookup = {source.name: source for source in sources}
+    checked = arm_answers = 0
+    wanted = set()
+    with zipfile.ZipFile(work / "packets.zip") as archive:
+        def read(member):
+            data = archive.read(member)
+            if sha256(data).hexdigest() != member.split(".")[0]:
+                raise ValueError("archive member digest differs")
+            wanted.add(member)
+            return data
+
+        current = None
+        for row in records:
+            source = lookup[row["name"]]
+            if source != current:
+                original = parse_metis_graph(work / "graphs" / source.name)
+                expected_problem, expected_queries = make_bank(original)
+                current = source
+            packet = read(row["packet"])
+            if packet != pack_session_packet(expected_problem, expected_queries[:row["count"]]):
+                raise ValueError("saved packet differs from the registered query bank")
+            problem, queries = unpack_session_packet(packet)
+            if (len(queries) != row["count"] or set(row["outputs"]) != set(ARMS)
+                    or any(not members for members in row["outputs"].values())):
+                raise ValueError("saved bank has the wrong geometry")
+            _check_original(work / "graphs" / source.name, source, problem, queries)
+            arm_answers += len(ARMS) * len(queries)
+            for member in sorted(set().union(*row["outputs"].values())):
+                _verify_result(packet, read(member), problem.n, len(queries))
+                checked += len(queries)
+        if set(archive.namelist()) != wanted or len(archive.namelist()) != len(wanted):
+            raise ValueError("archive has unexpected or duplicate entries")
+    passed = all(item["passed"] for group in ratios.values() for item in group.values())
+    return dict(verdict="PASS" if passed else "FAIL_TIMING", cells=len(records),
+                measured_arm_samples=len(records)*len(ARMS)*30, arm_answers=arm_answers,
+                independently_replayed_answers=checked,
+                ratios_spectra_over_comparator=ratios)
+
+
+def run(args, sources=SOURCES):
+    work = args.work_dir
+    work.mkdir(parents=True, exist_ok=False)
+    graphs = work / "graphs"
+    graphs.mkdir()
+    banks = []
+    failures = {}
+    unavailable = {}
+    topologies = set()
+    start = time.perf_counter()
+    for source in sources:
+        try:
+            graph = acquire(source, args.graph_dir, graphs)
+            key = (graph.n, graph.edges)
+            if key in topologies:
+                raise ValueError("duplicate graph topology")
+            topologies.add(key)
+            problem, queries = make_bank(graph)
+            _check_original(graph.path, source, problem, queries)
+            banks.append((source.name, problem, queries))
+        except (OSError, SourceIdentityError) as error:
+            unavailable[source.name] = str(error)
+        except ValueError as error:
+            failures[source.name] = str(error)
+    if unavailable or failures:
+        return dict(verdict="INCOMPLETE_INPUT" if unavailable else "FAIL_ADMISSION",
+                    unavailable=unavailable, failures=failures, cells=0, measured_arm_samples=0)
+    topologies.clear()
+    prepared = time.perf_counter()
+    exact = ExactRuntime(args.exact_library or build_exact_runtime(work / "spectra"))
+    direct = Direct2SATRuntime(args.direct_library or build_direct_twosat_runtime(work / "direct"))
+    if not args.cadical_library and not args.cadical_source:
+        raise ValueError("provide --cadical-source or --cadical-library")
+    cadical = CadicalExactRuntime(args.cadical_library or build_cadical_exact_runtime(work / "cadical", args.cadical_source))
+    solvers = {
+        "spectra": lambda packet: exact.solve_session_packet(packet, mode="auto", max_bytes=CAP),
+        "cadical": lambda packet: cadical.solve_session_packet(packet, max_bytes=CAP),
+    }
+    for engine in ("auto", "dag", "tile"):
+        solvers["direct_" + engine] = lambda packet, engine=engine: direct.solve_session_packet(packet, engine=engine, max_bytes=CAP)
+    built = time.perf_counter()
+    cells = 0
+    gc_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        with (work / "measurements.jsonl").open("x", encoding="utf-8") as trace:
+            with zipfile.ZipFile(work / "packets.zip", "x", zipfile.ZIP_DEFLATED, compresslevel=3) as archive:
+                for name, problem, queries in banks:
+                    for count in COUNTS:
+                        record = measure_cell(name, problem, queries, count, solvers, archive)
+                        trace.write(json.dumps(record, allow_nan=False) + "\n")
+                        trace.flush()
+                        cells += 1
+    finally:
+        if gc_enabled:
+            gc.enable()
+    return dict(verdict="MEASURED", graph_revision=UPSTREAM, graph_names=[row.name for row in sources],
+                cadical_commit=CADICAL_COMMIT, cadical_version=cadical.signature, spectra_api=EXACT_API_VERSION,
+                native_abi=EXACT_NATIVE_ABI, python=platform.python_version(), machine=platform.machine(),
+                os=platform.system(), graph_preparation_seconds=prepared-start, build_and_load_seconds=built-prepared,
+                measured_field_wall_seconds=time.perf_counter()-built, cells=cells)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    actions = parser.add_subparsers(dest="action", required=True)
+    measure = actions.add_parser("run", help="prepare graphs, build or load solvers, and measure the five arms")
+    measure.add_argument("--work-dir", required=True, type=Path, help="new directory for graphs, packets and timing samples")
+    data = measure.add_mutually_exclusive_group(required=True)
+    data.add_argument("--graph-dir", type=Path, help="directory containing the six pinned METIS files")
+    data.add_argument("--fetch", action="store_true", help="download the six pinned graphs (654,456 bytes)")
+    measure.add_argument("--exact-library", type=Path)
+    measure.add_argument("--direct-library", type=Path)
+    baseline = measure.add_mutually_exclusive_group(required=True)
+    baseline.add_argument("--cadical-source", type=Path, help="pinned official CaDiCaL Git checkout for an explicit Linux build")
+    baseline.add_argument("--cadical-library", type=Path, help="existing proof-carrying adapter and its build receipt")
+    verify = actions.add_parser("replay", help="verify retained outputs afresh against the original inputs")
+    verify.add_argument("--work-dir", required=True, type=Path)
+    args = parser.parse_args(argv)
+    result = run(args) if args.action == "run" else replay(args.work_dir)
+    print("SPECTRA_TRANSFER " + json.dumps(result, sort_keys=True))
+    return int(result["verdict"] not in ("MEASURED", "PASS"))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

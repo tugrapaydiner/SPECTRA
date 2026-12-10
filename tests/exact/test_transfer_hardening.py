@@ -111,3 +111,50 @@ def test_short_proof_banks_fit_the_output_budget(runtime, mode, connected):
     answer = runtime.solve_session_packet(packet, mode=mode, max_bytes=1 << 20)
     assert answer.unsat_count == (128 if connected else 64)
     assert verify_session_output(packet, answer.output)
+
+
+def test_graph_transfer_queries_have_original_witnesses(tmp_path):
+    from itertools import combinations
+    from benchmarks.exact import graph_transfer as transfer
+    from benchmarks.wap.graph import parse_metis_graph
+
+    n = 33
+    path = tmp_path / 'generated.graph'
+    edges = tuple(combinations(range(n), 2))
+    rows = [' '.join(str(u + 1) for u in range(n) if u != v) for v in range(n)]
+    path.write_text('\n'.join([f'{n} {len(edges)}', *rows]) + '\n', encoding='ascii')
+    graph = parse_metis_graph(path)
+    problem, queries = transfer.make_bank(graph)
+    assert problem.edges == edges and len(set(queries)) == 1024
+    trap = 1 << (problem.palette - 1)
+    trapped = set()
+    for index, query in enumerate(queries):
+        if index % 2:
+            edge = tuple(v for v, allowed in query if allowed == trap)
+            assert edge in edges
+            trapped.add(edge)
+        else:
+            assert all(allowed == problem.masks[v] ^ trap for v, allowed in query)
+    assert len(trapped) == 512
+
+
+def test_graph_transfer_order_is_position_balanced():
+    from benchmarks.exact import graph_transfer as transfer
+
+    orders = transfer.execution_orders('generated.graph', 64)
+    assert orders == transfer.execution_orders('generated.graph', 64)
+    assert len(orders) == 30 and all(set(row) == set(transfer.ARMS) for row in orders)
+    for column in zip(*orders):
+        assert all(column.count(arm) == 6 for arm in transfer.ARMS)
+
+
+def test_graph_transfer_reports_unavailable_inputs_before_build(tmp_path, capsys):
+    from benchmarks.exact import graph_transfer as transfer
+
+    work = tmp_path / 'work'
+    code = transfer.main(['run', '--graph-dir', str(tmp_path), '--work-dir', str(work),
+                          '--cadical-source', str(tmp_path)])
+    outcome = json.loads(capsys.readouterr().out.split('SPECTRA_TRANSFER ', 1)[1])
+    assert code == 1 and outcome['verdict'] == 'INCOMPLETE_INPUT'
+    assert set(outcome['unavailable']) == {graph.name for graph in transfer.SOURCES}
+    assert outcome['cells'] == 0 and not (work / 'spectra').exists()
