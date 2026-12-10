@@ -757,6 +757,8 @@ struct Observer {
             return false;
         size_t at=16;
         std::vector<W> selected(n,0);
+        const uint8_t* last_labels=nullptr;  // The serialized bank is immutable throughout this call.
+        const uint8_t* zero_labels=nullptr;
         ProofScratch proof_scratch; // call-local, also for concurrent observer use
         for(U first_row=0;first_row<rows;first_row+=64) {
             U lanes=std::min<U>(64,rows-first_row);W sat_mask=0;
@@ -769,6 +771,10 @@ struct Observer {
                 auto pins=bank.row(first_row+lane);
                 if(status==1) {
                     if(length) return false;
+                    // A previous model can represent this row only if it also satisfies these pins.
+                    if(last_labels && std::all_of(pins.begin(),pins.end(),[&](Pin pin) {
+                        return (pin.allowed>>last_labels[pin.vertex])&1;
+                    }) && std::memcmp(labels,last_labels,n)==0) continue;
                     W bit=W(1)<<lane;sat_mask|=bit;
                     for(U v=0;v<n;++v) {
                         U label=labels[v];
@@ -778,14 +784,20 @@ struct Observer {
                     }
                     for(auto pin:pins)
                         if(!((pin.allowed>>labels[pin.vertex])&1)) return false;
+                    last_labels=labels;
                 } else if(status==0) {
-                    for(U v=0;v<n;++v) if(labels[v]) return false;
+                    if(zero_labels) {
+                        if(std::memcmp(labels,zero_labels,n)!=0) return false;
+                    } else {
+                        for(U v=0;v<n;++v) if(labels[v]) return false;
+                        zero_labels=labels;
+                    }
                     if(!verify(pins,0,nullptr,0,output+at,length,&proof_scratch)) return false;
                 } else return false;
                 at+=length;
             }
-            // Check all SAT lanes against independently reconstructed original
-            // equal-colour conflicts with one word operation per conflict/tile.
+            // Equal label arrays share the representative lane's original-edge check.
+            if(!sat_mask) continue;
             for(auto pair:conflicts) {
                 W left=(pair.first%2)?selected[pair.first/2]:~selected[pair.first/2];
                 W right=(pair.second%2)?selected[pair.second/2]:~selected[pair.second/2];

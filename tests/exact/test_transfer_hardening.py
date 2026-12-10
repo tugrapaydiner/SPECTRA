@@ -164,3 +164,43 @@ def test_graph_transfer_reports_unavailable_inputs_before_build(tmp_path, capsys
     assert code == 1 and outcome['verdict'] == 'INCOMPLETE_INPUT'
     assert set(outcome['unavailable']) == {graph.name for graph in transfer.SOURCES}
     assert outcome['cells'] == 0 and not (work / 'spectra').exists()
+
+
+@pytest.mark.parametrize('row', (1, 63, 64, 128))
+def test_repeated_bank_labels_still_check_every_request(runtime, row):
+    from spectra.exact import pack_query_bank
+
+    problem = ExactProblem.create(2, 2, ((0, 1),), (3, 3))
+    queries = [()] * 129
+    queries[row] = ((0, 2),)
+    packet = pack_query_bank(problem, queries)
+    first, second = bytes((0, 1)), bytes((1, 0))
+
+    def serialize(labels):
+        return struct.pack('<4sIQ', b'SCQ2', 2, len(labels)) + b''.join(
+            bytes((1,)) + pair + bytes(4) for pair in labels
+        )
+
+    with runtime.prepare(problem) as session:
+        labels = [first] * len(queries)
+        assert not session.check_bank(packet, serialize(labels))
+        labels[row] = second
+        assert session.check_bank(packet, serialize(labels))
+        labels[:2] = [bytes((0, 0))] * 2
+        assert not session.check_bank(packet, serialize(labels))
+
+
+def test_unsat_padding_is_checked_on_each_bank_row(runtime):
+    from spectra.exact import pack_query_bank
+
+    problem = ExactProblem.create(3, 2, ((0, 1),), (3, 3, 3))
+    queries = (((0, 0),),) * 129
+    packet = pack_query_bank(problem, queries)
+    with runtime.prepare(problem) as session:
+        output = session.solve_bank(packet).output
+        stride = (len(output) - 16) // len(queries)
+        assert session.check_bank(packet, output)
+        for row in (0, 1, 63, 64, 128):
+            changed = bytearray(output)
+            changed[16 + row * stride + problem.n] = 1
+            assert not session.check_bank(packet, bytes(changed))
