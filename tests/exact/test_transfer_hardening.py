@@ -144,6 +144,32 @@ def test_graph_transfer_queries_have_original_witnesses(tmp_path):
     transfer._check_original(path, source, problem, queries)
 
 
+def test_dimacs_transfer_checks_original_edges(tmp_path):
+    from benchmarks.exact import graph_transfer as transfer
+
+    source_dir = tmp_path / 'source'
+    opened = tmp_path / 'opened'
+    source_dir.mkdir()
+    opened.mkdir()
+    name = 'control.col'
+    raw = b'c control\np edge 3 2\ne 2 1\ne 2 3\n'
+    (source_dir / name).write_bytes(raw)
+
+    def identity(data):
+        blob = hashlib.sha1(f'blob {len(data)}\0'.encode() + data).hexdigest()
+        return transfer.GraphSource(name, 3, 2, len(data), blob)
+
+    graph = transfer.acquire(identity(raw), source_dir, opened)
+    assert graph.edges == ((0, 1), (1, 2))
+    problem = ExactProblem.create(3, 3, graph.edges, (5, 6, 5))
+    rows = ((), ((0, 4), (1, 4)))
+    transfer._check_original(opened / name, identity(raw), problem, rows)
+    changed = raw.replace(b'e 2 3', b'e 1 3')
+    (opened / name).write_bytes(changed)
+    with pytest.raises(ValueError, match='original'):
+        transfer._check_original(opened / name, identity(changed), problem, rows)
+
+
 def test_graph_transfer_order_is_position_balanced():
     from benchmarks.exact import graph_transfer as transfer
 
@@ -154,15 +180,17 @@ def test_graph_transfer_order_is_position_balanced():
         assert all(column.count(arm) == 6 for arm in transfer.ARMS)
 
 
-def test_graph_transfer_reports_unavailable_inputs_before_build(tmp_path, capsys):
+@pytest.mark.parametrize(('options', 'cohort'), (((), 'networkit'), (('--cohort', 'color04'), 'color04')))
+def test_graph_transfer_reports_unavailable_inputs_before_build(tmp_path, capsys, options, cohort):
     from benchmarks.exact import graph_transfer as transfer
 
     work = tmp_path / 'work'
-    code = transfer.main(['run', '--graph-dir', str(tmp_path), '--work-dir', str(work),
+    code = transfer.main(['run', *options, '--graph-dir', str(tmp_path), '--work-dir', str(work),
                           '--cadical-source', str(tmp_path)])
     outcome = json.loads(capsys.readouterr().out.split('SPECTRA_TRANSFER ', 1)[1])
     assert code == 1 and outcome['verdict'] == 'INCOMPLETE_INPUT'
-    assert set(outcome['unavailable']) == {graph.name for graph in transfer.SOURCES}
+    assert len(transfer.COLLECTIONS[cohort].sources) == 6
+    assert set(outcome['unavailable']) == {graph.name for graph in transfer.COLLECTIONS[cohort].sources}
     assert outcome['cells'] == 0 and not (work / 'spectra').exists()
 
 

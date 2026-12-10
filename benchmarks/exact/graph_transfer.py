@@ -1,4 +1,4 @@
-"""Compare five first-use, proof-carrying exact services on pinned METIS graphs."""
+"""Compare five first-use, proof-carrying exact services on pinned graph collections."""
 from __future__ import annotations
 
 import argparse
@@ -26,7 +26,7 @@ from benchmarks.exact.cadical_exact import (
     CADICAL_COMMIT, CadicalExactRuntime, build_cadical_exact_runtime,
 )
 from benchmarks.exact.direct_twosat import Direct2SATRuntime, build_direct_twosat_runtime
-from benchmarks.wap.graph import Graph, parse_metis_graph, verify_coloring
+from benchmarks.wap.graph import Graph, parse_dimacs_col, parse_metis_graph, verify_coloring
 from benchmarks.wap.workload import deterministic_dsatur
 
 
@@ -49,6 +49,28 @@ SOURCES = (
     GraphSource("polblogs.graph", 1490, 16715, 143808, "ad18dcc1e90e7ef8e8e6d68da531b36748a1d151"),
     GraphSource("power.graph", 4941, 6594, 67968, "7be58cafff392a9eb662c73051726caa11589f9a"),
 )
+
+
+class GraphCollection(NamedTuple):
+    repository: str
+    revision: str
+    directory: str
+    sources: tuple[GraphSource, ...]
+
+
+NETWORKIT = GraphCollection("networkit/networkit", UPSTREAM, "input", SOURCES)
+# Smallest eligible upstream blob in each of six COLOR04 families.
+COLOR04 = GraphCollection(
+    "marijnheule/clicolcom", "4932048642da2144f387961b595112277afff82f", "graphs", (
+        GraphSource("ash331GPIA.col", 662, 4185, 40214, "e145729a4c24f0574c34161f48568b978b991b69"),  # sparse Jacobians
+        GraphSource("games120.col", 120, 638, 5251, "fbab82b90dee22aa93d43b5fef7e589d3bb7d73a"),  # football schedules
+        GraphSource("homer.col", 561, 1629, 15729, "6cf3fd2332f396e26a7419b31ebe209d0663e0ec"),  # literary encounters
+        GraphSource("myciel6.col", 95, 755, 5798, "019e773da1c58d003ee509ae5f39e4f93f976d98"),  # Mycielski graphs
+        GraphSource("qg.order30.col", 900, 26100, 254753, "55b5d77dfea181b21375cc420698fe9e79fb079f"),  # Latin squares
+        GraphSource("zeroin.i.3.col", 206, 3540, 29570, "50fd01953ff7dd523b01006079d03f1f5c77dcd7"),  # register allocation
+    ),
+)
+COLLECTIONS = {"networkit": NETWORKIT, "color04": COLOR04}
 ARMS = ("spectra", "cadical", "direct_auto", "direct_dag", "direct_tile")
 COUNTS = (1, 8, 64, 1024)
 # Each SPECTRA/comparator pair bounds the geometric mean and maximum across the six graphs.
@@ -130,9 +152,18 @@ def _authenticate(raw, source):
         raise SourceIdentityError(f"{source.name} differs from its pinned upstream object")
 
 
-def acquire(source, graph_dir, destination):
+def _parse_original(path):
+    if path.suffix == ".col":
+        return parse_dimacs_col(path)
+    if path.suffix == ".graph":
+        return parse_metis_graph(path)
+    raise ValueError("unsupported original graph format")
+
+
+def acquire(source, graph_dir, destination, collection=NETWORKIT):
     if graph_dir is None:
-        url = f"https://raw.githubusercontent.com/networkit/networkit/{UPSTREAM}/input/{source.name}"
+        url = (f"https://raw.githubusercontent.com/{collection.repository}/{collection.revision}/"
+               f"{collection.directory}/{source.name}")
         with urlopen(url, timeout=30) as stream:
             raw = stream.read(source.size + 1)
     else:
@@ -144,7 +175,7 @@ def acquire(source, graph_dir, destination):
     path = destination / source.name
     with path.open("xb") as stream:
         stream.write(raw)
-    graph = parse_metis_graph(path)
+    graph = _parse_original(path)
     if (graph.n, graph.m) != (source.vertices, source.edges) or graph.sha256 != sha256(raw).hexdigest():
         raise ValueError(f"{source.name} differs from its catalog dimensions or original bytes")
     return graph
@@ -253,13 +284,52 @@ def summarize(records, sources):
     return summary
 
 
+def _check_dimacs_edges(raw, problem):
+    remaining = set(problem.edges)
+    header_seen = False
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line or line.startswith((b"c", b"#", b"%")):
+            continue
+        fields = line.lower().split()
+        if fields[0] == b"p":
+            if (header_seen or len(fields) != 4 or fields[1] not in (b"edge", b"edges", b"col")
+                    or tuple(map(int, fields[2:])) != (problem.n, len(problem.edges))):
+                raise ValueError("packet dimensions differ from the original DIMACS header")
+            header_seen = True
+            continue
+        if not header_seen or len(fields) != 3 or fields[0] not in (b"e", b"a"):
+            raise ValueError("unexpected original DIMACS record")
+        u, v = int(fields[1]) - 1, int(fields[2]) - 1
+        edge = (min(u, v), max(u, v))
+        if edge not in remaining:
+            raise ValueError("extra or repeated original DIMACS edge")
+        remaining.remove(edge)
+    if not header_seen or remaining:
+        raise ValueError("missing original DIMACS header or edge")
+
+
+def _check_metis_edges(raw, problem, neighbors):
+    rows = (line.split() for line in raw.splitlines() if not line.lstrip().startswith(b"%"))
+    header = list(map(int, next(rows, ())))
+    if header[:2] != [problem.n, len(problem.edges)] or header[2:] not in ([], [0], [0, 1]):
+        raise ValueError("packet geometry differs from original graph")
+    for expected in neighbors:
+        fields = next(rows, None)
+        if fields is None:
+            raise ValueError("missing original METIS adjacency row")
+        vertices = [int(word) for word in fields]
+        if len(vertices) != len(expected) or set(vertices) != expected:
+            raise ValueError("packet edge differs from original adjacency")
+    if any(rows):
+        raise ValueError("extra original METIS vertex row")
+
+
 def _check_original(path, source, problem, queries):
     raw = read_bounded(path, max_bytes=source.size)
     _authenticate(raw, source)
-    rows = (line.split() for line in raw.splitlines() if not line.lstrip().startswith(b"%"))
-    header = list(map(int, next(rows)))
-    if header[:2] != [problem.n, len(problem.edges)] or header[2:] not in ([], [0], [0, 1]):
-        raise ValueError("packet geometry differs from original graph")
+    if (problem.n, len(problem.edges)) != (source.vertices, source.edges):
+        raise ValueError("packet dimensions differ from registered graph")
     neighbors = [set() for _ in range(problem.n)]
     trap = 1 << (problem.palette - 1)
     witness = tuple(mask ^ trap for mask in problem.masks)
@@ -270,12 +340,12 @@ def _check_original(path, source, problem, queries):
             raise ValueError("witness assigns adjacent vertices the same color")
         neighbors[u].add(v + 1)
         neighbors[v].add(u + 1)
-    for expected in neighbors:
-        vertices = [int(word) for word in next(rows)]
-        if len(vertices) != len(expected) or set(vertices) != expected:
-            raise ValueError("packet edge differs from original adjacency")
-    if any(rows) or len(queries) != len(set(queries)):
-        raise ValueError("extra vertex row or repeated query")
+    if path.suffix == ".col":
+        _check_dimacs_edges(raw, problem)
+    else:
+        _check_metis_edges(raw, problem, neighbors)
+    if len(queries) != len(set(queries)):
+        raise ValueError("repeated query")
     trapped = set()
     for index, query in enumerate(queries):
         endpoints = [v for v, mask in query if mask == trap]
@@ -311,7 +381,7 @@ def replay(work, sources=SOURCES):
         for row in records:
             source = lookup[row["name"]]
             if source != current:
-                original = parse_metis_graph(work / "graphs" / source.name)
+                original = _parse_original(work / "graphs" / source.name)
                 expected_problem, expected_queries = make_bank(original)
                 current = source
             packet = read(row["packet"])
@@ -335,7 +405,9 @@ def replay(work, sources=SOURCES):
                 ratios_spectra_over_comparator=ratios)
 
 
-def run(args, sources=SOURCES):
+def run(args, sources=None, collection=NETWORKIT):
+    if sources is None:
+        sources = collection.sources
     work = args.work_dir
     work.mkdir(parents=True, exist_ok=False)
     graphs = work / "graphs"
@@ -347,7 +419,7 @@ def run(args, sources=SOURCES):
     start = time.perf_counter()
     for source in sources:
         try:
-            graph = acquire(source, args.graph_dir, graphs)
+            graph = acquire(source, args.graph_dir, graphs, collection)
             key = (graph.n, graph.edges)
             if key in topologies:
                 raise ValueError("duplicate graph topology")
@@ -391,7 +463,7 @@ def run(args, sources=SOURCES):
     finally:
         if gc_enabled:
             gc.enable()
-    return dict(verdict="MEASURED", graph_revision=UPSTREAM, graph_names=[row.name for row in sources],
+    return dict(verdict="MEASURED", graph_revision=collection.revision, graph_names=[row.name for row in sources],
                 cadical_commit=CADICAL_COMMIT, cadical_version=cadical.signature, spectra_api=EXACT_API_VERSION,
                 native_abi=EXACT_NATIVE_ABI, python=platform.python_version(), machine=platform.machine(),
                 os=platform.system(), graph_preparation_seconds=prepared-start, build_and_load_seconds=built-prepared,
@@ -404,8 +476,8 @@ def main(argv=None):
     measure = actions.add_parser("run", help="prepare graphs, build or load solvers, and measure the five arms")
     measure.add_argument("--work-dir", required=True, type=Path, help="new directory for graphs, packets and timing samples")
     data = measure.add_mutually_exclusive_group(required=True)
-    data.add_argument("--graph-dir", type=Path, help="directory containing the six pinned METIS files")
-    data.add_argument("--fetch", action="store_true", help="download the six pinned graphs (654,456 bytes)")
+    data.add_argument("--graph-dir", type=Path, help="directory containing the selected collection's pinned originals")
+    data.add_argument("--fetch", action="store_true", help="download the six pinned graph files")
     measure.add_argument("--exact-library", type=Path)
     measure.add_argument("--direct-library", type=Path)
     baseline = measure.add_mutually_exclusive_group(required=True)
@@ -413,8 +485,13 @@ def main(argv=None):
     baseline.add_argument("--cadical-library", type=Path, help="existing proof-carrying adapter and its build receipt")
     verify = actions.add_parser("replay", help="verify retained outputs afresh against the original inputs")
     verify.add_argument("--work-dir", required=True, type=Path)
+    for action in (measure, verify):
+        action.add_argument("--cohort", choices=COLLECTIONS, default="networkit",
+                            help="registered graph collection (default: networkit)")
     args = parser.parse_args(argv)
-    result = run(args) if args.action == "run" else replay(args.work_dir)
+    collection = COLLECTIONS[args.cohort]
+    result = (run(args, collection=collection) if args.action == "run"
+              else replay(args.work_dir, collection.sources))
     print("SPECTRA_TRANSFER " + json.dumps(result, sort_keys=True))
     return int(result["verdict"] not in ("MEASURED", "PASS"))
 

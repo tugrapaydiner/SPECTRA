@@ -1,6 +1,12 @@
 name: exact graph transfer
 on:
   workflow_dispatch:
+    inputs:
+      cohort:
+        description: Registered graph collection
+        type: choice
+        options: [networkit, color04]
+        default: networkit
   push:
     paths:
       - benchmarks/exact/graph_transfer.py
@@ -14,7 +20,9 @@ jobs:
   compare:
     if: >-
       github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'push' && contains(github.event.head_commit.message, '[run exact transfer]')) ||
+      (github.event_name == 'push' &&
+       (contains(github.event.head_commit.message, '[run exact transfer]') ||
+        contains(github.event.head_commit.message, '[run color04 transfer]'))) ||
       (github.event.pull_request.head.repo.full_name == github.repository &&
        github.event.changes.body.from != null &&
        contains(github.event.pull_request.body, '<!-- run-exact-transfer -->') &&
@@ -27,6 +35,9 @@ jobs:
       matrix:
         os: [ubuntu-24.04, ubuntu-24.04-arm]
     env:
+      TRANSFER_COHORT: >-
+        ${{ inputs.cohort || (github.event_name == 'push' &&
+        contains(github.event.head_commit.message, '[run color04 transfer]') && 'color04') || 'networkit' }}
       OMP_NUM_THREADS: '1'
       PYTHONDONTWRITEBYTECODE: '1'
     steps:
@@ -46,8 +57,8 @@ jobs:
       - name: Measure the five exact services
         run: >-
           /usr/bin/time -f 'SPECTRA_RESOURCES stage=run elapsed_s=%e user_s=%U system_s=%S max_rss_kib=%M'
-          python -m benchmarks.exact.graph_transfer run --fetch --cadical-source .external/cadical --work-dir "$RUNNER_TEMP/transfer"
+          python -m benchmarks.exact.graph_transfer run --cohort "$TRANSFER_COHORT" --fetch --cadical-source .external/cadical --work-dir "$RUNNER_TEMP/transfer"
       - name: Replay certificates against the graph originals
         run: >-
           /usr/bin/time -f 'SPECTRA_RESOURCES stage=replay elapsed_s=%e user_s=%U system_s=%S max_rss_kib=%M'
-          python -m benchmarks.exact.graph_transfer replay --work-dir "$RUNNER_TEMP/transfer"
+          python -m benchmarks.exact.graph_transfer replay --cohort "$TRANSFER_COHORT" --work-dir "$RUNNER_TEMP/transfer"
