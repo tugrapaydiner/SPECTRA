@@ -86,6 +86,19 @@ jobs:
           tests/benchmarks/test_campaign_verify.py tests/svm
           -k "not native_sanitizer_builds_execute_checked_unsat"
 
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        if: matrix.python == '3.13'
+        with:
+          repository: arminbiere/cadical
+          ref: c60730422e758ef1cebe7aeddf2dda31c996bf04 # 3.0.1
+          path: .external/cadical
+          persist-credentials: false
+      - name: Build and check the official CaDiCaL adapter with MSVC
+        if: matrix.python == '3.13'
+        env:
+          CADICAL_SOURCE: ${{ github.workspace }}/.external/cadical
+        run: python -m pytest -ra tests/exact/test_cadical_baseline.py
+
   sanitizers:
     name: sanitizers (${{ matrix.sanitizer }})
     runs-on: ubuntu-24.04

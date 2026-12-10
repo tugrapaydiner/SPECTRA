@@ -13,11 +13,20 @@ import subprocess
 import tempfile
 import time
 
+from spectra._json import read_bounded
+from spectra._native_build import publish_build
+
 ADAPTER_SOURCE = Path(__file__).with_name("cadical_exact_native.cpp")
 PROOF_SUPPORT_SOURCE = Path(__file__).with_name("direct_twosat_native.cpp")
 CADICAL_COMMIT = "c60730422e758ef1cebe7aeddf2dda31c996bf04"
 CADICAL_TAG = "rel-3.0.1"
-SCHEMA = "spectra.cadical_exact_build.v3"
+SCHEMA = "spectra.cadical_exact_build.v4"
+LEGACY_SCHEMA = "spectra.cadical_exact_build.v3"
+MSVC_HEADER = Path(__file__).with_name("msvc") / "unistd.h"
+# SHA-256 manifests of the 160 upstream source inputs and the 91 compiled units.
+PINNED_INPUTS = "7cd890f3abf7e169a9c9615e3eab0a6e3b71b790094d28015fb49dc7f43ebe8b"
+PINNED_CORE = "408be158c9bce59aec9b00582b221e58c42ff45f09fb78b99c8676ac6459ca7c"
+PINNED_HEADER = "b7111690c61935b9c096d3701be59b3c3d26c555eab8e070f19eb2a97dc5d38c"
 DEFAULT_BYTES = 512 << 20
 
 
@@ -86,10 +95,91 @@ def _run(
     return completed
 
 
-def _head(source: Path) -> str:
-    return _run(
-        ["git", "rev-parse", "HEAD"], cwd=source, timeout=30
-    ).stdout.strip()
+def _snapshot_core(source: Path, target: Path) -> tuple[list[Path], list[Path]]:
+    if not source.is_dir():
+        raise ValueError("CaDiCaL source tree is incomplete")
+    inputs = sorted(
+        (path for path in source.iterdir() if path.suffix in (".c", ".cpp", ".h", ".hpp")),
+        key=lambda path: path.name,
+    )
+    if len(inputs) != 160:
+        raise ValueError("CaDiCaL source inventory differs from the pinned release")
+    target.mkdir()
+    remaining = 5 << 20  # All 160 pinned files occupy about 2 MiB before CRLF conversion.
+    copies = []
+    for path in inputs:
+        data = read_bounded(path, max_bytes=remaining)
+        remaining -= len(data)
+        copy = target / path.name
+        copy.write_bytes(data.replace(b"\r\n", b"\n"))
+        copies.append(copy)
+    if _source_records(copies)[1] != PINNED_INPUTS:
+        raise ValueError("CaDiCaL source bytes differ from the pinned release")
+    cpp = [p for p in copies if p.suffix == ".cpp" and not p.name.endswith("ical.cpp")]
+    return cpp, [p for p in copies if p.suffix == ".c"]
+
+
+def _tool(name: str) -> str:
+    resolved = shutil.which(name)
+    if resolved is None:
+        raise FileNotFoundError(name)
+    return resolved
+
+
+def _linux_optimization(sanitizer: str) -> list[str]:
+    if sanitizer == "none":
+        return ["-O3", "-DNDEBUG"]
+    return ["-O1", "-g", "-fno-omit-frame-pointer", "-fsanitize=" + sanitizer,
+            "-fno-sanitize-recover=all"]
+
+
+def _build_objects(scratch, cpp, c, compiler, c_compiler, sanitizer, windows):
+    src = scratch / "src"
+    objects = scratch / "objects"
+    objects.mkdir()
+    logs = []
+    if windows:
+        common = [
+            "/nologo", "/c", "/O2", "/MT", "/DNDEBUG", "/DNBUILD", "/DNOMINMAX",
+            "/D_CRT_SECURE_NO_WARNINGS", "/D_CRT_NONSTDC_NO_WARNINGS", "/Zc:preprocessor",
+            "/I" + str(scratch / "msvc"), "/I" + str(src), "/FI" + str(scratch / "msvc/unistd.h"),
+        ]
+        cpp_flags = [*common, "/std:c++17", "/EHsc", "/D__PRETTY_FUNCTION__=__FUNCSIG__"]
+        c_flags = [*common, "/std:c11"]
+        for driver, flags, sources in ((compiler, cpp_flags, cpp), (c_compiler, c_flags, c)):
+            for index in range(0, len(sources), 12):
+                group = sources[index:index + 12]
+                logs.append(_run([driver, *flags, *(str(p) for p in group)], cwd=objects))
+        archive = scratch / "cadical-core.lib"
+        archiver = _tool("lib")
+        members = [p.stem + ".obj" for p in (*cpp, *c)]
+        archive_command = [archiver, "/nologo", "/OUT:" + str(archive), *members]
+    else:
+        optimization = _linux_optimization(sanitizer)
+        common = ["-fPIC", "-DNBUILD", "-I" + str(src), *optimization]
+        cpp_flags = ["-std=c++11", *common]
+        c_flags = ["-std=c11", *common]
+        for driver, flags, sources in ((compiler, cpp_flags, cpp), (c_compiler, c_flags, c)):
+            for p in sources:
+                logs.append(_run([driver, *flags, "-c", str(p), "-o", p.stem + ".o"], cwd=objects))
+        archive = scratch / "libcadical-pic.a"
+        archiver = _tool("ar")
+        members = [p.stem + ".o" for p in (*cpp, *c)]
+        archive_command = [archiver, "rcs", str(archive), *members]
+    archive_result = _run(archive_command, cwd=objects)
+    if not archive.is_file():
+        raise RuntimeError("CaDiCaL core archive was not produced")
+    return archive, {
+        "cadical_cpp_compile_flags": cpp_flags,
+        "cadical_c_compile_flags": c_flags,
+        "cadical_archive_sha256": _sha256(archive),
+        "archiver": archiver,
+        "archive_command": archive_command,
+        "archive_stdout": archive_result.stdout,
+        "archive_stderr": archive_result.stderr,
+        "official_compile_stdout": "".join(log.stdout for log in logs),
+        "official_compile_stderr": "".join(log.stderr for log in logs),
+    }
 
 
 def build_cadical_exact_runtime(
@@ -100,184 +190,84 @@ def build_cadical_exact_runtime(
     c_compiler: str | None = None,
     sanitizer: str = "none",
 ) -> Path:
-    """Build the exact pinned official sources as PIC and link the adapter."""
-    if os.name != "posix" or platform.system() != "Linux":
-        raise NotImplementedError(
-            "the official CaDiCaL challenge currently builds on Linux"
-        )
-    if sanitizer not in ("none", "undefined", "address,undefined"):
-        raise ValueError("unsupported sanitizer")
-    source = Path(cadical_source).resolve(strict=True)
-    if _head(source) != CADICAL_COMMIT:
-        raise ValueError("CaDiCaL source commit differs from the frozen challenge")
-    source_dir = source / "src"
-    header = source_dir / "cadical.hpp"
-    if not header.is_file():
-        raise ValueError("CaDiCaL source tree is incomplete")
-
-    official_cpp_sources = sorted(
-        path
-        for path in source_dir.glob("*.cpp")
-        if not path.name.endswith("ical.cpp")
-    )
-    official_c_sources = sorted(source_dir.glob("*.c"))
-    official_sources = [*official_cpp_sources, *official_c_sources]
-    if len(official_cpp_sources) < 40 or not official_c_sources:
-        raise ValueError("CaDiCaL source inventory is unexpectedly small")
-    if not any(path.name == "kitten.c" for path in official_c_sources):
-        raise ValueError("CaDiCaL Kitten source is missing")
-    source_records, source_manifest = _source_records(official_sources)
-
-    compiler = compiler or "g++"
-    c_compiler = c_compiler or "gcc"
-    resolved = shutil.which(compiler)
-    resolved_c = shutil.which(c_compiler)
-    archiver = shutil.which("ar")
-    if resolved is None:
-        raise FileNotFoundError(compiler)
-    if resolved_c is None:
-        raise FileNotFoundError(c_compiler)
-    if archiver is None:
-        raise FileNotFoundError("ar")
-
+    """Build the pinned official core and its proof adapter on Linux or Windows x64."""
+    windows = os.name == "nt" and platform.machine().lower() in ("amd64", "x86_64")
+    if not windows and platform.system() != "Linux":
+        raise NotImplementedError("the CaDiCaL adapter builds on Linux and Windows x64")
+    if sanitizer not in ("none", "undefined", "address,undefined") or (windows and sanitizer != "none"):
+        raise ValueError("unsupported sanitizer on this platform")
+    source_dir = Path(cadical_source).resolve(strict=True) / "src"
     destination = Path(directory).resolve()
     destination.mkdir(parents=True, exist_ok=True)
-    library = destination / "libcadical_exact.so"
-    receipt = destination / "build.json"
-    if library.exists() or receipt.exists():
+    library = destination / ("cadical_exact.dll" if windows else "libcadical_exact.so")
+    if library.exists() or (destination / "build.json").exists():
         raise FileExistsError("CaDiCaL adapter build outputs already exist")
 
     started = time.perf_counter_ns()
-    common = [
-        "-fPIC",
-        "-DNBUILD",
-        "-I" + str(source_dir),
-    ]
-    if sanitizer == "none":
-        optimization = ["-O3", "-DNDEBUG"]
-    else:
-        optimization = [
-            "-O1",
-            "-g",
-            "-fno-omit-frame-pointer",
-            "-fsanitize=" + sanitizer,
-            "-fno-sanitize-recover=all",
-        ]
-    cpp_flags = ["-std=c++11", *common, *optimization]
-    c_flags = ["-std=c11", *common, *optimization]
-
-    adapter_flags = [
-        "-std=c++17",
-        "-shared",
-        "-fPIC",
-        "-fvisibility=hidden",
-        "-Wall",
-        "-Wextra",
-        "-Werror",
-        "-fno-fast-math",
-        "-ffp-contract=off",
-        *optimization,
-    ]
-
-    with tempfile.TemporaryDirectory(dir=destination) as temporary_name:
-        temporary = Path(temporary_name)
-        object_dir = temporary / "cadical-objects"
-        object_dir.mkdir()
-        objects = []
-        compile_stdout = []
-        compile_stderr = []
-        for index, source_file in enumerate(official_cpp_sources):
-            target_object = object_dir / f"cpp-{index:03d}-{source_file.stem}.o"
-            command = [
-                resolved,
-                *cpp_flags,
-                "-c",
-                str(source_file),
-                "-o",
-                str(target_object),
+    with tempfile.TemporaryDirectory(dir=destination) as directory_name:
+        scratch = Path(directory_name)
+        src = scratch / "src"
+        cpp, c = _snapshot_core(source_dir, src)
+        records, manifest = _source_records([*cpp, *c])
+        adapter = scratch / ADAPTER_SOURCE.name
+        support = scratch / PROOF_SUPPORT_SOURCE.name
+        shutil.copyfile(ADAPTER_SOURCE, adapter)
+        shutil.copyfile(PROOF_SUPPORT_SOURCE, support)
+        compatibility = None
+        if windows:
+            compatibility = scratch / "msvc" / "unistd.h"
+            compatibility.parent.mkdir()
+            shutil.copyfile(MSVC_HEADER, compatibility)
+        cxx = _tool(compiler or ("cl" if windows else "g++"))
+        cc = _tool(c_compiler or (cxx if windows else "gcc"))
+        archive, record = _build_objects(scratch, cpp, c, cxx, cc, sanitizer, windows)
+        target = scratch / library.name
+        if windows:
+            adapter_command = [
+                cxx, "/nologo", "/std:c++17", "/O2", "/MT", "/EHsc", "/fp:strict",
+                "/DNDEBUG", "/DNOMINMAX", "/Zc:preprocessor", "/FI" + str(compatibility),
+                "/I" + str(src), "/LD", str(adapter), str(archive), "psapi.lib", "advapi32.lib",
+                "/link", "/INCREMENTAL:NO", "/OPT:REF", "/OPT:ICF", "/OUT:" + str(target),
             ]
-            completed = _run(command, cwd=temporary)
-            compile_stdout.append(completed.stdout)
-            compile_stderr.append(completed.stderr)
-            objects.append(target_object)
-        for index, source_file in enumerate(official_c_sources):
-            target_object = object_dir / f"c-{index:03d}-{source_file.stem}.o"
-            command = [
-                resolved_c,
-                *c_flags,
-                "-c",
-                str(source_file),
-                "-o",
-                str(target_object),
+            version_args = ["/?"]
+        else:
+            optimization = _linux_optimization(sanitizer)
+            adapter_command = [
+                cxx, "-std=c++17", "-shared", "-fPIC", "-fvisibility=hidden", "-Wall",
+                "-Wextra", "-Werror", "-fno-fast-math", "-ffp-contract=off", *optimization,
+                "-I" + str(src), str(adapter), str(archive), "-pthread", "-ldl", "-o", str(target),
             ]
-            completed = _run(command, cwd=temporary)
-            compile_stdout.append(completed.stdout)
-            compile_stderr.append(completed.stderr)
-            objects.append(target_object)
-
-        archive = temporary / "libcadical-pic.a"
-        archive_command = [archiver, "rcs", str(archive), *(str(x) for x in objects)]
-        archive_result = _run(archive_command, cwd=temporary)
-        if not archive.is_file():
-            raise RuntimeError("PIC CaDiCaL archive was not produced")
-
-        target = temporary / library.name
-        adapter_command = [
-            resolved,
-            *adapter_flags,
-            "-I" + str(source_dir),
-            str(ADAPTER_SOURCE.resolve()),
-            str(archive),
-            "-pthread",
-            "-ldl",
-            "-o",
-            str(target),
-        ]
-        adapter_result = _run(adapter_command, cwd=temporary)
-        cxx_version = _run([resolved, "--version"], cwd=temporary, timeout=30)
-        c_version = _run([resolved_c, "--version"], cwd=temporary, timeout=30)
-        record = {
+            version_args = ["--version"]
+        linked = _run(adapter_command, cwd=scratch)
+        cxx_version = _run([cxx, *version_args], cwd=scratch, timeout=30)
+        c_version = cxx_version if cc == cxx else _run([cc, *version_args], cwd=scratch, timeout=30)
+        record.update({
             "schema": SCHEMA,
             "cadical_repository": "arminbiere/cadical",
             "cadical_tag": CADICAL_TAG,
             "cadical_commit": CADICAL_COMMIT,
-            "cadical_header_sha256": _sha256(header),
-            "cadical_source_files": source_records,
-            "cadical_source_manifest_sha256": source_manifest,
-            "cadical_cpp_compile_flags": cpp_flags,
-            "cadical_c_compile_flags": c_flags,
-            "cadical_archive_sha256": _sha256(archive),
-            "archiver": archiver,
-            "archive_command": archive_command,
-            "archive_stdout": archive_result.stdout,
-            "archive_stderr": archive_result.stderr,
-            "official_compile_stdout": "".join(compile_stdout),
-            "official_compile_stderr": "".join(compile_stderr),
-            "adapter_source": ADAPTER_SOURCE.name,
-            "adapter_source_sha256": _sha256(ADAPTER_SOURCE),
-            "proof_support_source": PROOF_SUPPORT_SOURCE.name,
-            "proof_support_source_sha256": _sha256(PROOF_SUPPORT_SOURCE),
+            "cadical_input_manifest_sha256": PINNED_INPUTS,
+            "cadical_header_sha256": _sha256(src / "cadical.hpp"),
+            "cadical_source_files": records,
+            "cadical_source_manifest_sha256": manifest,
+            "msvc_compat_sha256": _sha256(compatibility) if compatibility else None,
+            "adapter_source": adapter.name,
+            "adapter_source_sha256": _sha256(adapter),
+            "proof_support_source": support.name,
+            "proof_support_source_sha256": _sha256(support),
             "library": library.name,
             "library_sha256": _sha256(target),
-            "cxx_compiler": cxx_version.stdout + cxx_version.stderr,
-            "c_compiler": c_version.stdout + c_version.stderr,
+            "cxx_compiler": (cxx_version.stderr + cxx_version.stdout).strip().splitlines()[0],
+            "c_compiler": (c_version.stderr + c_version.stdout).strip().splitlines()[0],
             "adapter_command": adapter_command,
-            "adapter_stdout": adapter_result.stdout,
-            "adapter_stderr": adapter_result.stderr,
+            "adapter_stdout": linked.stdout,
+            "adapter_stderr": linked.stderr,
             "platform": platform.platform(),
             "machine": platform.machine(),
             "sanitizer": sanitizer,
             "elapsed_ns": time.perf_counter_ns() - started,
-        }
-        os.link(target, library)
-        try:
-            with receipt.open("x", encoding="utf-8") as stream:
-                json.dump(record, stream, sort_keys=True, indent=2)
-                stream.write("\n")
-        except BaseException:
-            library.unlink(missing_ok=True)
-            receipt.unlink(missing_ok=True)
-            raise
+        })
+        publish_build(target, library, record)
     return library
 
 
@@ -317,12 +307,16 @@ def _check_receipt(library: Path) -> dict:
         "sanitizer",
         "elapsed_ns",
     }
-    if (
-        type(value) is not dict
-        or set(value) != required
-        or value["schema"] != SCHEMA
-    ):
+    if type(value) is not dict or value.get("schema") not in (SCHEMA, LEGACY_SCHEMA):
         raise ValueError("CaDiCaL adapter build receipt differs")
+    if value["schema"] == SCHEMA:
+        required.update(("cadical_input_manifest_sha256", "msvc_compat_sha256"))
+    if set(value) != required:
+        raise ValueError("CaDiCaL adapter build receipt differs")
+    if value["schema"] == SCHEMA:
+        compat = _sha256(MSVC_HEADER) if library.suffix.lower() == ".dll" else None
+        if value["cadical_input_manifest_sha256"] != PINNED_INPUTS or value["msvc_compat_sha256"] != compat:
+            raise ValueError("CaDiCaL source inputs differ from the pinned build")
     if (
         value["cadical_repository"] != "arminbiere/cadical"
         or value["cadical_tag"] != CADICAL_TAG
@@ -350,7 +344,8 @@ def _check_receipt(library: Path) -> dict:
         manifest.update(b"\0")
         manifest.update(row["sha256"].encode("ascii"))
         manifest.update(b"\n")
-    if manifest.hexdigest() != value["cadical_source_manifest_sha256"]:
+    if (manifest.hexdigest() != value["cadical_source_manifest_sha256"]
+            or manifest.hexdigest() != PINNED_CORE or value["cadical_header_sha256"] != PINNED_HEADER):
         raise ValueError("CaDiCaL source manifest hash differs")
     if value["adapter_source"] != ADAPTER_SOURCE.name:
         raise ValueError("CaDiCaL adapter source name differs")

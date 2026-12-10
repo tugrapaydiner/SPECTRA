@@ -1,11 +1,13 @@
 """Correctness contracts for the official CaDiCaL proof-carrying adapter."""
 from __future__ import annotations
 
+import hashlib
 import itertools
 import json
 import os
 from pathlib import Path
 import random
+import shutil
 
 import pytest
 
@@ -21,7 +23,9 @@ from spectra.exact_proof import decode_proof
 
 from benchmarks.exact.cadical_exact import (
     CADICAL_COMMIT,
+    LEGACY_SCHEMA,
     CadicalExactRuntime,
+    _check_receipt,
     build_cadical_exact_runtime,
 )
 
@@ -72,7 +76,43 @@ def _statuses(output: bytes, n: int, count: int) -> tuple[int, ...]:
 def test_official_source_identity_and_signature(cadical_runtime):
     assert cadical_runtime.receipt["cadical_commit"] == CADICAL_COMMIT
     assert cadical_runtime.receipt["cadical_repository"] == "arminbiere/cadical"
-    assert "cadical" in cadical_runtime.signature.lower()
+    assert cadical_runtime.signature == "cadical-3.0.1"
+    assert len(cadical_runtime.receipt["cadical_source_files"]) == 91
+    assert bool(cadical_runtime.receipt["msvc_compat_sha256"]) == (os.name == "nt")
+
+
+def test_build_checks_source_headers_without_git(tmp_path):
+    source = os.environ.get("CADICAL_SOURCE")
+    if not source:
+        pytest.skip("set CADICAL_SOURCE to the pinned official sources")
+    upstream = tmp_path / "upstream"
+    shutil.copytree(Path(source) / "src", upstream / "src")
+    header = upstream / "src" / "internal.hpp"
+    header.write_bytes(header.read_bytes() + b"\n// edited\n")
+    target = tmp_path / "build"
+    with pytest.raises(ValueError, match="source bytes differ"):
+        build_cadical_exact_runtime(target, upstream)
+    assert list(target.iterdir()) == []
+
+
+def test_legacy_receipt_requires_the_official_core(cadical_runtime, tmp_path):
+    library = tmp_path / cadical_runtime.path.name
+    shutil.copyfile(cadical_runtime.path, library)
+    path = library.with_name("build.json")
+    receipt = json.loads(cadical_runtime.path.with_name("build.json").read_text(encoding="utf-8"))
+    receipt["schema"] = LEGACY_SCHEMA
+    del receipt["cadical_input_manifest_sha256"], receipt["msvc_compat_sha256"]
+    path.write_text(json.dumps(receipt), encoding="utf-8")
+    assert _check_receipt(library)["cadical_commit"] == CADICAL_COMMIT
+
+    receipt["cadical_source_files"][0]["sha256"] = "0" * 64
+    digest = hashlib.sha256()
+    for entry in receipt["cadical_source_files"]:
+        digest.update(entry["name"].encode() + b"\0" + entry["sha256"].encode() + b"\n")
+    receipt["cadical_source_manifest_sha256"] = digest.hexdigest()
+    path.write_text(json.dumps(receipt), encoding="utf-8")
+    with pytest.raises(ValueError, match="source manifest hash differs"):
+        CadicalExactRuntime(library)
 
 
 def test_mixed_bank_covers_sat_and_all_three_proof_kinds(cadical_runtime):

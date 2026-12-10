@@ -409,7 +409,7 @@ def main(argv=None):
     measure.add_argument("--exact-library", type=Path)
     measure.add_argument("--direct-library", type=Path)
     baseline = measure.add_mutually_exclusive_group(required=True)
-    baseline.add_argument("--cadical-source", type=Path, help="pinned official CaDiCaL Git checkout for an explicit Linux build")
+    baseline.add_argument("--cadical-source", type=Path, help="pinned official CaDiCaL source directory for an explicit Linux or Windows x64 build")
     baseline.add_argument("--cadical-library", type=Path, help="existing proof-carrying adapter and its build receipt")
     verify = actions.add_parser("replay", help="verify retained outputs afresh against the original inputs")
     verify.add_argument("--work-dir", required=True, type=Path)
