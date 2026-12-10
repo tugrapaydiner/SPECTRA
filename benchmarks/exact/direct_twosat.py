@@ -18,6 +18,8 @@ import subprocess
 import tempfile
 import time
 
+from spectra._native_build import publish_build
+
 NATIVE_SOURCE = Path(__file__).with_name("direct_twosat_native.cpp")
 MODE_SOURCE = Path(__file__).with_name("direct_twosat_modes.cpp")
 SOURCE_FILES = (NATIVE_SOURCE, MODE_SOURCE)
@@ -56,9 +58,9 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _source_digest() -> str:
+def _source_digest(sources: tuple[Path, ...] = SOURCE_FILES) -> str:
     digest = hashlib.sha256()
-    for path in SOURCE_FILES:
+    for path in sources:
         digest.update(path.name.encode("utf-8"))
         digest.update(b"\0")
         digest.update(path.read_bytes())
@@ -72,18 +74,21 @@ def build_direct_twosat_runtime(
     compiler: str | None = None,
     sanitizer: str = "none",
 ) -> Path:
-    """Build the standalone Linux shared library and write a bound receipt."""
-    if os.name != "posix" or platform.system() != "Linux":
-        raise NotImplementedError("the direct 2-SAT challenge currently builds on Linux")
+    """Build the standalone library on Linux or Windows x64 and record its sources."""
+    windows = os.name == "nt"
+    if not windows and platform.system() != "Linux":
+        raise NotImplementedError("the direct 2-SAT builder supports Linux and Windows x64")
     if sanitizer not in ("none", "undefined", "address,undefined"):
         raise ValueError("unsupported sanitizer")
-    compiler = compiler or "g++"
+    if windows and sanitizer != "none":
+        raise ValueError("sanitizer builds currently require Linux")
+    compiler = compiler or ("cl" if windows else "g++")
     resolved = shutil.which(compiler)
     if resolved is None:
         raise FileNotFoundError(compiler)
     destination = Path(directory).resolve()
     destination.mkdir(parents=True, exist_ok=True)
-    library = destination / "libdirect_twosat.so"
+    library = destination / ("direct_twosat.dll" if windows else "libdirect_twosat.so")
     receipt = destination / "build.json"
     if library.exists() or receipt.exists():
         raise FileExistsError("direct 2-SAT build outputs already exist")
@@ -110,8 +115,18 @@ def build_direct_twosat_runtime(
         ]
     started = time.perf_counter_ns()
     with tempfile.TemporaryDirectory(dir=destination) as temporary:
-        target = Path(temporary) / library.name
-        command = [resolved, *flags, str(MODE_SOURCE.resolve()), "-o", str(target)]
+        scratch = Path(temporary)
+        target = scratch / library.name
+        sources = tuple(scratch / path.name for path in SOURCE_FILES)
+        for source, snapshot in zip(SOURCE_FILES, sources):
+            shutil.copyfile(source, snapshot)
+        entry = scratch / MODE_SOURCE.name
+        if windows:
+            from spectra.svm_build import command_for
+
+            command = command_for(entry, target, target="portable", compiler=resolved)
+        else:
+            command = [resolved, *flags, str(entry), "-o", str(target)]
         completed = subprocess.run(
             command,
             cwd=temporary,
@@ -124,18 +139,18 @@ def build_direct_twosat_runtime(
         if completed.returncode:
             raise RuntimeError(completed.stdout + completed.stderr)
         version = subprocess.run(
-            [resolved, "--version"],
+            [resolved] if windows else [resolved, "--version"],
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
-            check=True,
+            check=not windows,
             timeout=10,
         )
         record = {
             "schema": SCHEMA,
             "sources": [path.name for path in SOURCE_FILES],
-            "source_sha256": _source_digest(),
+            "source_sha256": _source_digest(sources),
             "library": library.name,
             "library_sha256": _sha256(target),
             "compiler": version.stdout + version.stderr,
@@ -147,15 +162,7 @@ def build_direct_twosat_runtime(
             "stdout": completed.stdout,
             "stderr": completed.stderr,
         }
-        os.link(target, library)
-        try:
-            with receipt.open("x", encoding="utf-8") as stream:
-                json.dump(record, stream, sort_keys=True, indent=2)
-                stream.write("\n")
-        except BaseException:
-            library.unlink(missing_ok=True)
-            receipt.unlink(missing_ok=True)
-            raise
+        publish_build(target, library, record)
     return library
 
 
