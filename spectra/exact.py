@@ -667,6 +667,21 @@ class _CertifiedBankReplay:
         return True
 
 
+def _session_output_summary(packet: bytes, output: bytes) -> tuple[bool, int, int]:
+    """Count every CLI decision, even after the first incorrect answer."""
+    problem, rows = unpack_session_packet(packet)
+    answers = _certified_rows(output, problem.n, len(rows))
+    replay = None
+    verified = True
+    sat = 0
+    for (code, labels, proof), query in zip(answers, rows, strict=True):
+        sat += code
+        if replay is None:
+            replay = _CertifiedBankReplay(problem)
+        verified = verified and replay.verify(query, code, labels, proof)
+    return verified, len(rows), sat
+
+
 def _verify_admitted_output(problem: ExactProblem,
                             rows: tuple[tuple[tuple[int, int], ...], ...],
                             output: bytes) -> bool:

@@ -125,8 +125,7 @@ def main(argv: list[str] | None = None) -> int:
                 )
             else:
                 from .exact import (EXACT_API_VERSION, EXACT_NATIVE_ABI, build_exact_runtime,
-                                    decode_certified_output, unpack_session_packet,
-                                    verify_session_output)
+                                    _session_output_summary)
                 if args.action == "build":
                     library = build_exact_runtime(args.directory, compiler=args.compiler)
                     record = json.loads(library.with_name("build.json").read_text(encoding="utf-8"))
@@ -139,12 +138,9 @@ def main(argv: list[str] | None = None) -> int:
                 else:
                     packet = _read_binary(args.packet, max_bytes=args.max_bytes)
                     output = _read_binary(args.output, max_bytes=args.max_bytes)
-                    problem, rows = unpack_session_packet(packet)
-                    decoded = decode_certified_output(output, problem.n, len(rows))
-                    verified = verify_session_output(packet, output)
-                    _emit({"verified": verified, "queries": len(decoded),
-                           "sat": sum(code == 1 for code, _, _ in decoded),
-                           "unsat": sum(code == 0 for code, _, _ in decoded),
+                    verified, count, sat = _session_output_summary(packet, output)
+                    _emit({"verified": verified, "queries": count,
+                           "sat": sat, "unsat": count - sat,
                            "exact_api_version": EXACT_API_VERSION,
                            "native_abi": EXACT_NATIVE_ABI}, None)
                     return 0 if verified else 1

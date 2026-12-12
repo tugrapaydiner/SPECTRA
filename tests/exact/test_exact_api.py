@@ -429,6 +429,29 @@ def test_cli_replays_certified_output_without_native_code(tmp_path, capsys):
     }
 
 
+def test_cli_counts_all_decisions_after_a_wrong_answer(tmp_path, capsys):
+    packet = tmp_path / 'request.sbc1'
+    output = tmp_path / 'answer.scq2'
+    packet.write_bytes(pack_session_packet(tiny_problem(), ((), ((0, 0),), ())))
+    header = struct.pack('<4sIQ', b'SCQ2', 2, 3)
+    wrong = struct.pack('<BBBI', 1, 0, 0, 0)  # Adjacent vertices share a colour.
+    proof = struct.pack('<4s4I', b'SBP1', 1, 1, 0, 0)
+    bank = header + wrong + bytes(3) + struct.pack('<I', len(proof)) + proof
+    bank += struct.pack('<BBBI', 1, 0, 1, 0)
+    output.write_bytes(bank)
+    args = ['exact', 'verify', str(packet), str(output)]
+    assert cli_main(args) == 1
+    record = json.loads(capsys.readouterr().out)
+    assert record['verified'] is False
+    assert (record['queries'], record['sat'], record['unsat']) == (3, 2, 1)
+
+    output.write_bytes(bank + b'x')
+    assert cli_main(args) == 2
+    result = capsys.readouterr()
+    assert not result.out
+    assert 'unconsumed' in result.err
+
+
 def test_cli_exact_verify_enforces_file_limit(tmp_path, capsys):
     packet = tmp_path / 'request.sbc1'
     output = tmp_path / 'answer.scq2'
