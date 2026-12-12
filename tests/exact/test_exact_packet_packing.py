@@ -62,6 +62,40 @@ def test_problem_construction_owns_canonical_fixed_bytes():
         ExactProblem(2, 2, ((0, 0),), (0b11, 0b11))
 
 
+def test_graph_keeps_each_edge_when_a_generator_reuses_its_buffer():
+    def edges():
+        pair = [0, 1]
+        yield pair
+        pair[:] = [2, 1]
+        yield pair
+
+    problem = ExactProblem.create(3, 2, edges(), repeat(3, 3))
+    assert problem.edges == ((0, 1), (1, 2))
+    assert not problem.check(bytes((0, 0, 1)))
+    assert problem.check(bytes((0, 1, 0)))
+    assert pack_session_packet(problem, ((),)) == _scalar_reference(problem, ((),))
+
+
+def test_graph_rejects_excess_masks_and_edge_fields_without_reading_on():
+    def extra():
+        yield from (1, 2, 1)
+        raise AssertionError('consumed input after the first excess value')
+
+    with pytest.raises(ValueError, match='mask count'):
+        ExactProblem.create(2, 2, (), extra())
+    with pytest.raises(ValueError, match='distinct'):
+        ExactProblem.create(3, 2, (extra(),), (1, 1, 1))
+
+
+def test_graph_counts_duplicate_edges_toward_the_input_limit():
+    def edges():
+        yield from repeat((1, 0), 2_000_001)
+        raise AssertionError('consumed input after the first excess edge')
+
+    with pytest.raises(ValueError, match='edge count'):
+        ExactProblem.create(2, 2, edges(), (1, 1))
+
+
 def test_bulk_session_packet_is_byte_identical_to_scalar_reference():
     problem = ExactProblem.create(
         5, 4,
