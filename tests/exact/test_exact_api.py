@@ -137,6 +137,15 @@ def test_single_answer_replay_checks_edges_after_finding_the_proof_edge():
         assert not verify_answer(problem, pins, 'UNSAT_VERIFIED', b'', proof)
 
 
+def test_certified_decoder_checks_size_limits_before_reading_rows():
+    empty = struct.pack('<4sIQ', b'SCQ2', 100_000, 0)
+    assert decode_certified_output(empty, 100_000, 0) == ()
+    for vertices, count in ((100_001, 0), (0, 1_000_001)):
+        header = struct.pack('<4sIQ', b'SCQ2', vertices, count)
+        with pytest.raises(ValueError, match='geometry'):
+            decode_certified_output(header, vertices, count)
+
+
 def test_bank_and_proof_decoders_agree_on_path_lengths():
     header = struct.pack('<4sIQ', b'SCQ2', 2, 1)
     proof = struct.pack('<4s6I', b'SBP1', 2, 2, 1, 0, 3, 2)

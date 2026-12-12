@@ -12,13 +12,12 @@ import struct
 HEADER = struct.Struct('<4sIII')
 
 
-def _proof_header(payload: bytes, n: int) -> tuple[int, int, int]:
-    if type(n) is not int or not 0 <= n <= 100_000:
-        raise ValueError('invalid original variable count')
-    if type(payload) is not bytes or not HEADER.size <= len(payload) <= 20 + 16*n:
+def _proof_header(payload: bytes, n: int, offset: int, size: int) -> tuple[int, int, int]:
+    """Check SBP1 inside a byte range already bounded by the caller."""
+    if not HEADER.size <= size <= 20 + 16*n:
         raise ValueError('invalid bounded proof buffer')
-    magic, kind, left, right = HEADER.unpack_from(payload)
-    if magic != b'SBP1' or len(payload) != HEADER.size + 4*(left+right):
+    magic, kind, left, right = HEADER.unpack_from(payload, offset)
+    if magic != b'SBP1' or size != HEADER.size + 4*(left+right):
         raise ValueError('proof header/length differs')
     if kind == 1:
         if left != 1 or right != 0:
@@ -32,7 +31,11 @@ def _proof_header(payload: bytes, n: int) -> tuple[int, int, int]:
 
 
 def decode_proof(payload: bytes, n: int) -> tuple[int, tuple[int, ...], tuple[int, ...]]:
-    kind, left, right = _proof_header(payload, n)
+    if type(n) is not int or not 0 <= n <= 100_000:
+        raise ValueError('invalid original variable count')
+    if type(payload) is not bytes:
+        raise ValueError('invalid bounded proof buffer')
+    kind, left, right = _proof_header(payload, n, 0, len(payload))
     first = struct.unpack_from(f'<{left}I', payload, HEADER.size)
     second = struct.unpack_from(f'<{right}I', payload, HEADER.size + 4 * left)
     return kind, first, second

@@ -461,7 +461,8 @@ def decode_certified_output(payload: bytes, n: int,
 
 
 def _certified_rows(payload: bytes, n: int, count: int) -> Iterator[tuple[int, bytes, bytes]]:
-    if type(n) is not int or n < 0 or type(count) is not int or count < 0:
+    if (type(n) is not int or not 0 <= n <= 100_000
+            or type(count) is not int or not 0 <= count <= _BANK_LIMIT):
         raise ValueError('invalid expected certified-output geometry')
     if type(payload) is not bytes or len(payload) < CERTIFIED_OUTPUT_HEADER.size:
         raise ValueError('invalid certified output')
@@ -474,23 +475,22 @@ def _certified_rows(payload: bytes, n: int, count: int) -> Iterator[tuple[int, b
         if offset + n + 5 > len(payload):
             raise ValueError('truncated certified row')
         code = payload[offset]
-        labels = payload[offset + 1:offset + 1 + n]
-        length = struct.unpack_from('<I', payload, offset + 1 + n)[0]
+        start = offset + 1
+        length = struct.unpack_from('<I', payload, start + n)[0]
         offset += n + 5
         if offset + length > len(payload):
             raise ValueError('truncated proof bank')
-        proof = payload[offset:offset + length]
-        offset += length
         if code == 1:
-            if proof:
+            if length:
                 raise ValueError('SAT row must not carry contradiction evidence')
         elif code == 0:
-            if labels.count(0) != n:
+            if payload.count(0, start, start + n) != n:
                 raise ValueError('UNSAT padding must be zero')
-            _proof_header(proof, n)
+            _proof_header(payload, n, offset, length)
         else:
             raise ValueError('unknown certified decision')
-        yield code, labels, proof
+        yield code, payload[start:start + n], payload[offset:offset + length]
+        offset += length
     if offset != len(payload):
         raise ValueError('unconsumed certified output bytes')
 
