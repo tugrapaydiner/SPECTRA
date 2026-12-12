@@ -12,7 +12,9 @@ admission or checked separately; the module never silently drops them.
 """
 from __future__ import annotations
 
+from bisect import bisect_left
 from dataclasses import dataclass
+from itertools import pairwise
 from typing import Iterable, Mapping, Sequence
 
 from .exact_problem import ExactProblem
@@ -68,35 +70,8 @@ class ExamRepairModel:
     ) -> "ExamRepairModel":
         periods = cls._bounded_snapshot(period_ids, 64, "period identifier")
         exams = cls._bounded_snapshot(exam_ids, 100_000, "exam identifier")
-        student_rows: list[tuple[int, ...]] = []
-        try:
-            for row in students:
-                if len(student_rows) >= len(exams):
-                    raise ValueError("exam, student and candidate row counts differ")
-                if isinstance(row, (str, bytes)):
-                    raise ValueError("student rows must be integer iterables, not strings")
-                student_rows.append(tuple(row))
-        except TypeError as error:
-            raise ValueError("student rows must be iterable") from error
-        candidate_rows: list[tuple[str, ...]] = []
-        try:
-            iterator = iter(candidate_periods)
-        except TypeError as error:
-            raise ValueError("candidate rows must be iterable") from error
-        for row in iterator:
-            if len(candidate_rows) >= len(exams):
-                raise ValueError("exam, student and candidate row counts differ")
-            if isinstance(row, (str, bytes)):
-                raise ValueError("candidate rows must be period iterables, not strings")
-            try:
-                candidate_rows.append(tuple(row))
-            except TypeError as error:
-                raise ValueError("candidate rows must be iterable") from error
         if not 1 <= len(periods) <= 64:
             raise ValueError("period count must be in [1, 64]")
-        if len(student_rows) != len(exams) or len(candidate_rows) != len(exams):
-            raise ValueError("exam, student and candidate row counts differ")
-        candidates = tuple(candidate_rows)
         cls._check_identifiers(periods, "period")
         cls._check_identifiers(exams, "exam")
         if len(set(periods)) != len(periods):
@@ -104,30 +79,48 @@ class ExamRepairModel:
         if len(set(exams)) != len(exams):
             raise ValueError("exam identifiers must be unique")
 
-        period_at = {name: index for index, name in enumerate(periods)}
-        masks: list[int] = []
-        for row in candidates:
-            if not 1 <= len(row) <= 2 or any(type(value) is not str for value in row):
-                raise ValueError("each exam needs one or two exact period identifiers")
-            if len(set(row)) != len(row):
-                raise ValueError("candidate periods must be unique within an exam")
-            try:
-                indices = tuple(period_at[value] for value in row)
-            except KeyError as error:
-                raise ValueError("candidate names an unknown period") from error
-            masks.append(sum(1 << index for index in indices))
-
         normalized_students: list[tuple[int, ...]] = []
-        enrollment_total = 0
+        remaining = MAX_ENROLLMENTS
+        try:
+            for row in students:
+                if len(normalized_students) >= len(exams):
+                    raise ValueError("exam, student and candidate row counts differ")
+                normalized = cls._student_row(row, remaining)
+                remaining -= len(normalized)
+                normalized_students.append(normalized)
+        except TypeError as error:
+            raise ValueError("student rows must be iterable") from error
+        if len(normalized_students) != len(exams):
+            raise ValueError("exam, student and candidate row counts differ")
+
+        period_bits = {name: 1 << index for index, name in enumerate(periods)}
+        masks: list[int] = []
+        try:
+            for row in candidate_periods:
+                if len(masks) >= len(exams):
+                    raise ValueError("exam, student and candidate row counts differ")
+                if isinstance(row, (str, bytes)):
+                    raise ValueError("candidate rows must be period iterables, not strings")
+                mask = 0
+                for index, value in enumerate(row):
+                    if index >= 2 or type(value) is not str:
+                        raise ValueError("each exam needs one or two exact period identifiers")
+                    bit = period_bits.get(value)
+                    if bit is None:
+                        raise ValueError("candidate names an unknown period")
+                    if mask & bit:
+                        raise ValueError("candidate periods must be unique within an exam")
+                    mask |= bit
+                if not mask:
+                    raise ValueError("each exam needs one or two exact period identifiers")
+                masks.append(mask)
+        except TypeError as error:
+            raise ValueError("candidate rows must be iterable") from error
+        if len(masks) != len(exams):
+            raise ValueError("exam, student and candidate row counts differ")
+
         roster: dict[int, list[int]] = {}
-        for vertex, row in enumerate(student_rows):
-            if any(type(value) is not int or not 0 <= value < 1 << 63 for value in row):
-                raise ValueError("student identifiers must be bounded nonnegative integers")
-            normalized = tuple(sorted(set(row)))
-            enrollment_total += len(normalized)
-            if enrollment_total > MAX_ENROLLMENTS:
-                raise ValueError("enrollment count exceeds adapter bound")
-            normalized_students.append(normalized)
+        for vertex, normalized in enumerate(normalized_students):
             for student in normalized:
                 roster.setdefault(student, []).append(vertex)
 
@@ -153,11 +146,14 @@ class ExamRepairModel:
         for item in exclusions:
             if isinstance(item, (str, bytes)):
                 raise ValueError("exclusion must contain two exact exam identifiers")
-            row = tuple(item)
-            if len(row) != 2 or any(type(value) is not str for value in row):
+            try:
+                first, second = item
+            except (TypeError, ValueError) as error:
+                raise ValueError("exclusion must contain two exact exam identifiers") from error
+            if type(first) is not str or type(second) is not str:
                 raise ValueError("exclusion must contain two exact exam identifiers")
             try:
-                left, right = exam_at[row[0]], exam_at[row[1]]
+                left, right = exam_at[first], exam_at[second]
             except KeyError as error:
                 raise ValueError("exclusion names an unknown exam") from error
             if left == right:
@@ -176,6 +172,19 @@ class ExamRepairModel:
             students=tuple(normalized_students),
             conflict_reasons=tuple(reasons[edge] for edge in problem.edges),
         )
+
+    @staticmethod
+    def _student_row(row: Iterable[int], remaining: int) -> tuple[int, ...]:
+        if isinstance(row, (str, bytes)):
+            raise ValueError("student rows must be integer iterables, not strings")
+        distinct: set[int] = set()
+        for student in row:
+            if type(student) is not int or not 0 <= student < 1 << 63:
+                raise ValueError("student identifiers must be bounded nonnegative integers")
+            distinct.add(student)
+            if len(distinct) > remaining:
+                raise ValueError("enrollment count exceeds adapter bound")
+        return tuple(sorted(distinct))
 
     @staticmethod
     def _bounded_snapshot(values: Iterable[str], limit: int, name: str) -> tuple[str, ...]:
@@ -199,13 +208,17 @@ class ExamRepairModel:
                     f"{MAX_IDENTIFIER_CHARS} characters"
                 )
 
+    def _periods(self, vertex: int) -> tuple[str, ...]:
+        mask = self.problem.masks[vertex]
+        first = self.period_ids[(mask & -mask).bit_length() - 1]
+        if mask.bit_count() == 1:
+            return (first,)
+        return first, self.period_ids[mask.bit_length() - 1]
+
     @property
     def candidates(self) -> tuple[tuple[str, ...], ...]:
         """Return each exam's admitted candidate periods in colour order."""
-        return tuple(
-            tuple(self.period_ids[index] for index in range(len(self.period_ids)) if mask >> index & 1)
-            for mask in self.problem.masks
-        )
+        return tuple(self._periods(vertex) for vertex in range(self.problem.n))
 
     @property
     def info(self) -> dict:
@@ -344,18 +357,20 @@ class ExamRepairModel:
         if not verify_answer(self.problem, frozen, "UNSAT_VERIFIED", b"", certificate):
             raise ValueError("certificate does not prove this repair event infeasible")
         kind, left, right = decode_proof(certificate, self.problem.n)
-        effective = list(self.problem.masks)
-        for vertex, mask in frozen:
-            effective[vertex] &= mask
         if kind == 1:
             vertex = left[0]
             return {
                 "schema": "spectra.exam_repair.proof.v1",
                 "kind": "EMPTY_DOMAIN",
                 "exam": self.exam_ids[vertex],
-                "original_candidates": list(self.candidates[vertex]),
+                "original_candidates": list(self._periods(vertex)),
                 "remaining_candidates": [],
             }
+        roots = (left[0] // 2, right[0] // 2)
+        effective = {v: self.problem.masks[v] for v in roots}
+        for vertex, mask in frozen:
+            if vertex in effective:
+                effective[vertex] &= mask
         return {
             "schema": "spectra.exam_repair.proof.v1",
             "kind": "FORCED_OPPOSITES" if kind == 2 else "BASE_CONTRADICTION",
@@ -365,9 +380,8 @@ class ExamRepairModel:
 
     def _literal(self, literal: int) -> dict:
         vertex, side = divmod(literal, 2)
-        colors = tuple(index for index in range(self.problem.palette)
-                       if self.problem.masks[vertex] >> index & 1)
-        period = self.period_ids[colors[side]] if side < len(colors) else None
+        periods = self._periods(vertex)
+        period = periods[side] if side < len(periods) else None
         return {
             "literal": literal,
             "exam": self.exam_ids[vertex],
@@ -376,25 +390,24 @@ class ExamRepairModel:
             "side": side,
         }
 
-    def _explain_path(self, path: tuple[int, ...], effective: list[int]) -> dict:
-        reasons = {edge: reason for edge, reason in zip(
-            self.problem.edges, self.conflict_reasons
-        )}
+    def _explain_path(self, path: tuple[int, ...], effective: dict[int, int]) -> dict:
         nodes = [self._literal(literal) for literal in path]
         steps = []
-        for before, after in zip(path, path[1:]):
-            left, right = before // 2, after // 2
+        edges = self.problem.edges
+        for before_node, after_node in pairwise(nodes):
+            left, right = before_node["exam_index"], after_node["exam_index"]
             if left == right:
                 steps.append({
                     "kind": "SINGLETON_DOMAIN",
                     "exam": self.exam_ids[left],
-                    "therefore_period": self._literal(after)["period"],
+                    "therefore_period": after_node["period"],
                 })
                 continue
-            edge = (min(left, right), max(left, right))
-            reason = reasons[edge]
-            before_node = self._literal(before)
-            after_node = self._literal(after)
+            edge = (left, right) if left < right else (right, left)
+            index = bisect_left(edges, edge)  # Reasons follow the sorted original edges.
+            if index == len(edges) or edges[index] != edge:
+                raise ValueError("proof step has no original conflict")
+            reason = self.conflict_reasons[index]
             step = {
                 "kind": "SHARED_STUDENT_CONFLICT" if reason.kind == "shared_student"
                         else "EXPLICIT_EXCLUSION",

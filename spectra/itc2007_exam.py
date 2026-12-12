@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import hashlib
+from itertools import islice
 import re
 from typing import Iterable
 
@@ -103,39 +104,37 @@ class ITCExamInstance:
 
         Candidate rows contain one or two period indices and are assumed to have
         been pre-approved by the operator.  Period duration is still checked here.
-        Any unmodelled ITC section requires an explicit acknowledgement flag and
-        remains listed in the returned receipt.
+        Omitted constraints require acknowledge_ignored_constraints=True and
+        remain listed in the returned receipt.
         """
         ignored = self.ignored_constraint_counts
-        if ignored and not acknowledge_ignored_constraints:
+        if ignored and acknowledge_ignored_constraints is not True:
             names = ", ".join(name for name, _ in ignored)
             raise ValueError("ITC conflict-core conversion would ignore: " + names)
-        copied_rows: list[tuple[int, ...]] = []
-        try:
-            for row in candidate_periods:
-                if len(copied_rows) >= len(self.exams):
-                    raise ValueError("candidate row count differs from exam count")
-                if isinstance(row, (str, bytes)):
-                    raise ValueError("candidate rows must be period-index iterables")
-                copied_rows.append(tuple(row))
-        except TypeError as error:
-            raise ValueError("candidate rows must be period-index iterables") from error
-        rows = tuple(copied_rows)
-        if len(rows) != len(self.exams):
-            raise ValueError("candidate row count differs from exam count")
         names = tuple(
             f"{index:02d}:{period.identifier}"
             for index, period in enumerate(self.periods)
         )
         candidates: list[tuple[str, ...]] = []
-        for exam_index, (exam, row) in enumerate(zip(self.exams, rows)):
-            if not 1 <= len(row) <= 2 or any(type(value) is not int for value in row):
-                raise ValueError("every exam needs one or two exact period indices")
-            if len(set(row)) != len(row) or any(not 0 <= value < len(self.periods) for value in row):
-                raise ValueError("candidate period indices must be unique and in range")
-            if any(self.periods[value].duration < exam.duration for value in row):
-                raise ValueError(f"exam {exam_index} does not fit a candidate period")
-            candidates.append(tuple(names[value] for value in row))
+        try:
+            for index, values in enumerate(candidate_periods):
+                if index >= len(self.exams):
+                    raise ValueError("candidate row count differs from exam count")
+                if isinstance(values, (str, bytes)):
+                    raise ValueError("candidate rows must be period-index iterables")
+                row = values if type(values) is tuple else tuple(islice(values, 3))
+                if not 1 <= len(row) <= 2 or any(type(value) is not int for value in row):
+                    raise ValueError("every exam needs one or two exact period indices")
+                if len(set(row)) != len(row) or any(not 0 <= value < len(names) for value in row):
+                    raise ValueError("candidate period indices must be unique and in range")
+                duration = self.exams[index].duration
+                if any(self.periods[value].duration < duration for value in row):
+                    raise ValueError(f"exam {index} does not fit a candidate period")
+                candidates.append(tuple(names[value] for value in row))
+        except TypeError as error:
+            raise ValueError("candidate rows must be period-index iterables") from error
+        if len(candidates) != len(self.exams):
+            raise ValueError("candidate row count differs from exam count")
         exam_ids = tuple(f"exam-{index:04d}" for index in range(len(self.exams)))
         exclusions = tuple((exam_ids[left], exam_ids[right])
                            for left, right in self.exclusions)

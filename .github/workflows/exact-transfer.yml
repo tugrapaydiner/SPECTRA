@@ -1,0 +1,66 @@
+name: exact graph transfer
+on:
+  workflow_dispatch:
+    inputs:
+      cohort:
+        description: Registered graph collection
+        type: choice
+        options: [networkit, color04, dimacs]
+        default: networkit
+  push:
+    paths:
+      - spectra/_native/exact_binary.cpp
+      - benchmarks/exact/graph_transfer.py
+      - .github/workflows/exact-transfer.yml
+  pull_request:
+    types: [edited]
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'push' &&
+       (contains(github.event.head_commit.message, '[run exact transfer]') ||
+        contains(github.event.head_commit.message, '[run color04 transfer]'))) ||
+      (github.event.pull_request.head.repo.full_name == github.repository &&
+       github.event.changes.body.from != null &&
+       contains(github.event.pull_request.body, '<!-- run-exact-transfer -->') &&
+       !contains(github.event.changes.body.from, '<!-- run-exact-transfer -->'))
+    name: exact transfer (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    env:
+      TRANSFER_COHORT: >-
+        ${{ inputs.cohort || (github.event_name == 'push' &&
+        ((contains(github.event.head_commit.message, '[run exact transfer] [dimacs]') && 'dimacs') ||
+        (contains(github.event.head_commit.message, '[run color04 transfer]') && 'color04'))) || 'networkit' }}
+      OMP_NUM_THREADS: '1'
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: arminbiere/cadical
+          ref: c60730422e758ef1cebe7aeddf2dda31c996bf04 # 3.0.1
+          path: .external/cadical
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.13'
+      - name: Measure the five exact services
+        run: >-
+          /usr/bin/time -f 'SPECTRA_RESOURCES stage=run elapsed_s=%e user_s=%U system_s=%S max_rss_kib=%M'
+          python -m benchmarks.exact.graph_transfer run --cohort "$TRANSFER_COHORT" --fetch --cadical-source .external/cadical --work-dir "$RUNNER_TEMP/transfer"
+      - name: Replay certificates against the graph originals
+        run: >-
+          /usr/bin/time -f 'SPECTRA_RESOURCES stage=replay elapsed_s=%e user_s=%U system_s=%S max_rss_kib=%M'
+          python -m benchmarks.exact.graph_transfer replay --cohort "$TRANSFER_COHORT" --work-dir "$RUNNER_TEMP/transfer"

@@ -6,18 +6,18 @@ answer bank. Literal 2*v denotes the lower available colour; 2*v+1 the higher
 """
 from __future__ import annotations
 
+from itertools import islice, pairwise
 import struct
 
 HEADER = struct.Struct('<4sIII')
 
 
-def decode_proof(payload: bytes, n: int) -> tuple[int, tuple[int, ...], tuple[int, ...]]:
-    if type(n) is not int or not 0 <= n <= 100_000:
-        raise ValueError('invalid original variable count')
-    if type(payload) is not bytes or not HEADER.size <= len(payload) <= 20 + 16*n:
+def _proof_header(payload: bytes, n: int, offset: int, size: int) -> tuple[int, int, int]:
+    """Check SBP1 inside a byte range already bounded by the caller."""
+    if not HEADER.size <= size <= 20 + 16*n:
         raise ValueError('invalid bounded proof buffer')
-    magic, kind, left, right = HEADER.unpack_from(payload)
-    if magic != b'SBP1' or len(payload) != HEADER.size + 4*(left+right):
+    magic, kind, left, right = HEADER.unpack_from(payload, offset)
+    if magic != b'SBP1' or size != HEADER.size + 4*(left+right):
         raise ValueError('proof header/length differs')
     if kind == 1:
         if left != 1 or right != 0:
@@ -27,8 +27,76 @@ def decode_proof(payload: bytes, n: int) -> tuple[int, tuple[int, ...], tuple[in
             raise ValueError('path size outside original literal count')
     else:
         raise ValueError('unsupported proof kind')
-    values = tuple(value[0] for value in struct.iter_unpack('<I', payload[HEADER.size:]))
-    return kind, values[:left], values[left:]
+    return kind, left, right
+
+
+def decode_proof(payload: bytes, n: int) -> tuple[int, tuple[int, ...], tuple[int, ...]]:
+    if type(n) is not int or not 0 <= n <= 100_000:
+        raise ValueError('invalid original variable count')
+    if type(payload) is not bytes:
+        raise ValueError('invalid bounded proof buffer')
+    kind, left, right = _proof_header(payload, n, 0, len(payload))
+    first = struct.unpack_from(f'<{left}I', payload, HEADER.size)
+    second = struct.unpack_from(f'<{right}I', payload, HEADER.size + 4 * left)
+    return kind, first, second
+
+
+def _counted(values, limit):
+    for index, value in enumerate(values):
+        if index == limit:
+            raise ValueError('input limit exceeded')
+        yield value
+
+
+def _bounded(values, limit):
+    """Only a plain tuple has a fixed count that we can trust here."""
+    if type(values) is tuple:
+        if len(values) > limit:
+            raise ValueError('input limit exceeded')
+        return values
+    return _counted(values, limit)
+
+
+def _colour_bit(masks: tuple[int, ...], literal: int) -> int:
+    domain = masks[literal // 2]
+    low = domain & -domain
+    return domain ^ low if literal & 1 else low
+
+
+def _proof_requirements(masks: tuple[int, ...], certificate: bytes):
+    """Return the original edges and restricted root domains required by SBP1."""
+    kind, left, right = decode_proof(certificate, len(masks))
+    needed = set()
+    if kind == 1:
+        if left[0] >= len(masks):
+            return None
+        return needed, ((left[0], 0),)
+
+    bound = 2 * len(masks)
+    for path in (left, right):
+        if any(x >= bound for x in path) or len(set(path)) != len(path):
+            return None
+        for before, after in pairwise(path):
+            u, v = before // 2, after // 2
+            if u == v:
+                if before != 2*u+1 or after != 2*u or masks[u].bit_count() != 1:
+                    return None
+                continue
+            bit = _colour_bit(masks, before)
+            if not bit or bit != _colour_bit(masks, after ^ 1):
+                return None
+            needed.add((u, v) if u < v else (v, u))
+    if kind == 3:
+        if left[0] != right[-1] or left[-1] != right[0] or left[-1] != (left[0] ^ 1):
+            return None
+        return needed, ()
+
+    if left[-1] != (right[-1] ^ 1):
+        return None
+    roots = tuple((x // 2, _colour_bit(masks, x)) for x in (left[0], right[0]))
+    if any(not bit for _, bit in roots):
+        return None
+    return needed, roots
 
 
 def verify_answer(problem, query, status: str, labels: bytes, certificate: bytes) -> bool:
@@ -42,55 +110,50 @@ def verify_answer(problem, query, status: str, labels: bytes, certificate: bytes
         n, k = problem.n, problem.palette
         if type(n) is not int or not 0 <= n <= 100_000 or type(k) is not int or not 1 <= k <= 64:
             return False
-        masks = tuple(problem.masks)
-        if len(masks) != n or any(type(d) is not int or d <= 0 or d >> k or d.bit_count() > 2 for d in masks):
+        if type(labels) is not bytes or type(certificate) is not bytes:
             return False
-        choices = tuple(tuple(c for c in range(k) if d & (1 << c)) for d in masks)
-        edges = set()
-        for row in problem.edges:
-            u, v = row
-            if any(type(x) is not int or not 0 <= x < n for x in (u, v)) or u == v:
+        masks = problem.masks
+        if type(masks) is not tuple:
+            masks = tuple(islice(masks, n + 1))
+        if len(masks) != n or any(
+            type(d) is not int or d <= 0 or d >> k or d.bit_count() > 2 for d in masks
+        ):
+            return False
+
+        if status == 'SAT_VERIFIED':
+            sat = True
+            needed, roots = set(), ()
+            if certificate or len(labels) != n:
                 return False
-            edges.add((min(u, v), max(u, v)))
+        elif status == 'UNSAT_VERIFIED' and not labels:
+            sat = False
+            required = _proof_requirements(masks, certificate)
+            if required is None:
+                return False
+            needed, roots = required
+        else:
+            return False
+
+        for u, v in _bounded(problem.edges, 2_000_000):
+            if (type(u) is not int or type(v) is not int
+                    or not 0 <= u < n or not 0 <= v < n or u == v):
+                return False
+            if sat:
+                if labels[u] == labels[v]:
+                    return False
+            elif needed:
+                needed.discard((u, v) if u < v else (v, u))
+        if needed:
+            return False
+
         allowed = list(masks)
-        for row in query:
-            vertex, domain = row
+        for vertex, domain in _bounded(query, 1_000_000):
             if (type(vertex) is not int or not 0 <= vertex < n or
                     type(domain) is not int or not 0 <= domain < 1 << 64):
                 return False
             allowed[vertex] &= domain
-        if type(labels) is not bytes or type(certificate) is not bytes:
-            return False
-        if status == 'SAT_VERIFIED':
-            return (not certificate and len(labels) == n
-                    and all(c < k and (allowed[v] >> c) & 1 for v, c in enumerate(labels))
-                    and all(labels[u] != labels[v] for u, v in edges))
-        if status != 'UNSAT_VERIFIED' or labels:
-            return False
-        kind, a, b = decode_proof(certificate, n)
-        if kind == 1:
-            return a[0] < n and allowed[a[0]] == 0
-        if (any(not 0 <= x < 2*n for x in a+b) or
-                len(set(a)) != len(a) or len(set(b)) != len(b)):
-            return False
-
-        def color(literal):
-            row = choices[literal // 2]
-            return row[literal % 2] if literal % 2 < len(row) else None
-
-        for path in (a, b):
-            for before, after in zip(path, path[1:]):
-                u, v = before // 2, after // 2
-                if u == v:
-                    if before != 2*u+1 or after != 2*u or len(choices[u]) != 1:
-                        return False
-                elif ((min(u, v), max(u, v)) not in edges or color(before) is None
-                      or color(after ^ 1) is None or color(before) != color(after ^ 1)):
-                    return False
-        if kind == 3:
-            return a[0] == b[-1] and a[-1] == b[0] and a[-1] == (a[0] ^ 1)
-        return (a[-1] == (b[-1] ^ 1) and
-                all(color(root) is not None and allowed[root//2] == 1 << color(root)
-                    for root in (a[0], b[0])))
+        if sat:
+            return all((mask >> c) & 1 for mask, c in zip(allowed, labels))
+        return all(allowed[v] == bit for v, bit in roots)
     except (ValueError, TypeError, AttributeError, OverflowError, struct.error):
         return False
