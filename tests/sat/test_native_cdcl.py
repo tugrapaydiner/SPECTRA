@@ -136,8 +136,8 @@ def test_native_build_publication_and_source_identity(
         return subprocess.CompletedProcess(command, 0, "test compiler\n", "")
 
     monkeypatch.setattr(module, "SOURCE", source)
-    monkeypatch.setattr(module.shutil, "which", lambda name: name)
-    monkeypatch.setattr(module.subprocess, "run", compiler)
+    monkeypatch.setattr(shutil, "which", lambda name: name)
+    monkeypatch.setattr(subprocess, "run", compiler)
     builder = getattr(module, builder_name)
     if event == "source-edit":
         library = builder(destination)
