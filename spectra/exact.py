@@ -21,7 +21,7 @@ import sysconfig
 import tempfile
 import threading
 import time
-from typing import Iterable, Sequence
+from typing import Iterable, Iterator, Sequence
 
 from .exact_problem import ExactProblem
 from ._exact_wire import (
@@ -537,13 +537,16 @@ CERTIFIED_OUTPUT_HEADER = struct.Struct('<4sIQ')
 def decode_certified_output(payload: bytes, n: int,
                             count: int) -> tuple[tuple[int, bytes, bytes], ...]:
     """Strictly decode SCQ2 without importing or trusting the native runtime."""
+    return tuple(_certified_rows(payload, n, count))
+
+
+def _certified_rows(payload: bytes, n: int, count: int) -> Iterator[tuple[int, bytes, bytes]]:
     if type(n) is not int or n < 0 or type(count) is not int or count < 0:
         raise ValueError('invalid expected certified-output geometry')
     if type(payload) is not bytes or len(payload) < CERTIFIED_OUTPUT_HEADER.size:
         raise ValueError('invalid certified output')
     if CERTIFIED_OUTPUT_HEADER.unpack_from(payload) != (b'SCQ2', n, count):
         raise ValueError('certified output header differs')
-    rows: list[tuple[int, bytes, bytes]] = []
     offset = CERTIFIED_OUTPUT_HEADER.size
     if count > (len(payload) - offset) // (n + 5):
         raise ValueError('truncated certified row bank')
@@ -562,15 +565,14 @@ def decode_certified_output(payload: bytes, n: int,
             if proof:
                 raise ValueError('SAT row must not carry contradiction evidence')
         elif code == 0:
-            if any(labels):
+            if labels.count(0) != n:
                 raise ValueError('UNSAT padding must be zero')
             decode_proof(proof, n)
         else:
             raise ValueError('unknown certified decision')
-        rows.append((code, labels, proof))
+        yield code, labels, proof
     if offset != len(payload):
         raise ValueError('unconsumed certified output bytes')
-    return tuple(rows)
 
 
 class _CertifiedBankReplay:
@@ -639,7 +641,7 @@ class _CertifiedBankReplay:
                 if not ((allowed >> labels[vertex]) & 1):
                     return False
             return True
-        if code != 0 or any(labels):
+        if code != 0 or labels.count(0) != self.n:
             return False
         kind, left, right = decode_proof(certificate, self.n)
         if any(not 0 <= literal < 2 * self.n for literal in left + right):
@@ -667,12 +669,15 @@ def _verify_admitted_output(problem: ExactProblem,
                             rows: tuple[tuple[tuple[int, int], ...], ...],
                             output: bytes) -> bool:
     try:
-        answers = decode_certified_output(output, problem.n, len(rows))
-        replay = _CertifiedBankReplay(problem)
-        return all(
-            replay.verify(query, code, labels, proof)
-            for query, (code, labels, proof) in zip(rows, answers)
-        )
+        answers = _certified_rows(output, problem.n, len(rows))
+        replay = None
+        # Exhaust the decoder so it also checks for bytes after the final row.
+        for (code, labels, proof), query in zip(answers, rows, strict=True):
+            if replay is None:
+                replay = _CertifiedBankReplay(problem)
+            if not replay.verify(query, code, labels, proof):
+                return False
+        return True
     except (ValueError, TypeError, AttributeError, IndexError, OverflowError, struct.error):
         return False
 

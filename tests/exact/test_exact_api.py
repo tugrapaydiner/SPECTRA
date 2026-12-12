@@ -116,6 +116,23 @@ def test_repeated_sat_labels_must_match_every_query_and_problem():
     assert not verify_certified_output(restricted, ((),), bank(second))
 
 
+@pytest.mark.parametrize('count', [0, 1, 65])
+def test_certified_bank_replay_consumes_the_entire_output(count):
+    problem = tiny_problem()
+    queries = ((),) * count
+    packet = pack_session_packet(problem, queries)
+    header = struct.pack('<4sIQ', b'SCQ2', 2, count)
+    row = b'\x01\x00\x01' + bytes(4)
+    bank = header + row * count
+    assert verify_session_output(packet, bank)
+    assert decode_certified_output(bank, 2, count) == ((1, bytes((0, 1)), b''),) * count
+    for damaged in (bank[:-1], bank + b'\x00', bank + row):
+        assert not verify_session_output(packet, damaged)
+        assert not verify_certified_output(problem, queries, damaged)
+        with pytest.raises(ValueError):
+            decode_certified_output(damaged, 2, count)
+
+
 def test_session_replay_rejects_malformed_packet_inputs():
     problem = ExactProblem.create(3, 2, ((0, 1), (1, 2)), (0b11,) * 3)
     packet = pack_session_packet(problem, (((0, 1),),))
