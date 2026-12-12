@@ -12,6 +12,7 @@ import hashlib
 import importlib.util
 from itertools import pairwise
 import json
+from operator import eq
 from pathlib import Path
 import platform
 import struct
@@ -152,16 +153,12 @@ def pack_query_bank(problem: ExactProblem,
     return _pack_query_bank(p.n, queries, frozen=False)
 
 
-def _pack_admitted_session_packet(problem: ExactProblem,
+def _pack_admitted_session_packet(n: int, palette: int, edge_count: int, fixed: bytes,
                                   queries: Iterable[Iterable[Sequence[int]]], *,
                                   frozen: bool) -> bytes:
-    offsets, vertices, masks = _query_columns(problem.n, queries, frozen=frozen)
-    fixed = problem._sbc1_fixed
-    if len(fixed) != 8 * (problem.n + len(problem.edges)):
-        raise AssertionError('admitted fixed-graph bytes differ')
+    offsets, vertices, masks = _query_columns(n, queries, frozen=frozen)
     header = SESSION_PACKET_HEADER.pack(
-        SESSION_PACKET_MAGIC, problem.n, problem.palette,
-        len(problem.edges), len(offsets) - 1, len(vertices), 0, 0,
+        SESSION_PACKET_MAGIC, n, palette, edge_count, len(offsets) - 1, len(vertices), 0, 0,
     )
     return b''.join((header, fixed, offsets, vertices, masks))
 
@@ -172,41 +169,61 @@ def pack_session_packet(problem: ExactProblem,
     admitted = problem if type(problem) is ExactProblem else ExactProblem.create(
         problem.n, problem.palette, problem.edges, problem.masks
     )
-    return _pack_admitted_session_packet(admitted, queries, frozen=False)
+    fixed = admitted._sbc1_fixed
+    if type(fixed) is not bytes or len(fixed) != 8 * (admitted.n + len(admitted.edges)):
+        raise AssertionError('admitted fixed-graph bytes differ')
+    return _pack_admitted_session_packet(
+        admitted.n, admitted.palette, len(admitted.edges), fixed, queries, frozen=False,
+    )
 
 
 def pack_validated_session_packet(problem: ExactProblem,
                                   rows: Iterable[tuple[tuple[int, int], ...]]) -> bytes:
     """Serialize a previously admitted problem and frozen request bank.
 
-    The graph is still scanned for exact types, sorted uniqueness and bounds, but
-    it is not copied and re-sorted. This function is intended for study-freeze or
-    deployment preparation; its cost is outside a ready-packet endpoint and must
-    be reported separately.
+    Check the original masks and ordered edges against the cached graph before
+    reading any queries. Charge this preparation separately from ready-packet work.
     """
     n, palette_value = problem.n, problem.palette
     if type(n) is not int or not 0 <= n <= 100_000:
         raise ValueError('session packet n outside native bound')
     if type(palette_value) is not int or not 1 <= palette_value <= 64:
         raise ValueError('session packet palette outside [1, 64]')
-    if type(problem.masks) is not tuple or len(problem.masks) != n:
+    masks, edges = problem.masks, problem.edges
+    if type(masks) is not tuple or len(masks) != n:
         raise ValueError('session packet masks differ')
-    palette_mask = (1 << palette_value) - 1 if palette_value < 64 else (1 << 64) - 1
-    for mask in problem.masks:
-        if (type(mask) is not int or mask <= 0 or mask & ~palette_mask or
-                mask.bit_count() not in (1, 2)):
+    limit = 1 << palette_value
+    for mask in masks:
+        if (type(mask) is not int or not 0 < mask < limit or
+                (palette_value > 2 and mask.bit_count() > 2)):
             raise ValueError('session packet original domain differs')
-    if type(problem.edges) is not tuple or len(problem.edges) > 2_000_000:
+    if type(edges) is not tuple or len(edges) > 2_000_000:
         raise ValueError('session packet edge bank differs')
     previous = None
-    for edge in problem.edges:
+    for edge in edges:
         if (type(edge) is not tuple or len(edge) != 2 or
-                any(type(v) is not int for v in edge) or
+                type(edge[0]) is not int or type(edge[1]) is not int or
                 not 0 <= edge[0] < edge[1] < n or
                 (previous is not None and edge <= previous)):
             raise ValueError('session packet edges must be sorted unique pairs')
         previous = edge
-    return _pack_admitted_session_packet(problem, rows, frozen=True)
+
+    fixed = problem._sbc1_fixed
+    if type(fixed) is not bytes or len(fixed) != 8 * (n + len(edges)):
+        raise ValueError('session packet fixed graph size differs')
+    view = memoryview(fixed)
+    mask_bytes = view[:8 * n]
+    encoded_masks = (mask_bytes.cast('Q') if sys.byteorder == 'little' else
+                     (value for value, in struct.iter_unpack('<Q', mask_bytes)))
+    if not all(map(eq, masks, encoded_masks)):
+        raise ValueError('session packet fixed graph masks differ')
+    if edges:
+        encoded_edges = struct.iter_unpack('<II', view[8 * n:])
+        if not all(map(eq, edges, encoded_edges)):
+            raise ValueError('session packet fixed graph edges differ')
+    return _pack_admitted_session_packet(
+        n, palette_value, len(edges), fixed, rows, frozen=True,
+    )
 
 
 def unpack_session_packet(payload: bytes) -> tuple[ExactProblem,

@@ -94,6 +94,29 @@ def test_validated_packer_rechecks_even_a_forged_problem_object():
         pack_validated_session_packet(malformed, ((),))
 
 
+def test_validated_packet_rejects_stale_masks_or_edges():
+    source = ExactProblem.create(3, 2, ((0, 1),), (1, 2, 1))
+    for changed in (
+        ExactProblem.create(3, 2, ((0, 1),), (1, 1, 1)),
+        ExactProblem.create(3, 2, ((0, 2),), (1, 2, 1)),
+    ):
+        object.__setattr__(changed, '_sbc1_fixed', source._sbc1_fixed)
+        with pytest.raises(ValueError, match='fixed graph'):
+            pack_validated_session_packet(changed, ((),))
+
+
+def test_validated_packet_uses_the_graph_checked_before_reading_queries():
+    problem = ExactProblem.create(2, 2, ((0, 1),), (1, 2))
+    expected = _scalar_reference(problem, ((),))
+
+    def rows():
+        other = ExactProblem.create(2, 2, ((0, 1),), (1, 1))
+        object.__setattr__(problem, '_sbc1_fixed', other._sbc1_fixed)
+        yield ()
+
+    assert pack_validated_session_packet(problem, rows()) == expected
+
+
 def test_packet_limits_fail_before_iterating_large_rows_or_pins():
     problem = ExactProblem.create(1, 1, (), (1,))
 
