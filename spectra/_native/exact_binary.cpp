@@ -732,9 +732,10 @@ struct ProofScratch {
 struct Observer {
     U n,k;W cap;
     std::vector<W> masks;
-    std::vector<std::pair<U,U>> edges,conflicts;
+    std::vector<std::pair<U,U>> conflicts;
+    std::vector<U> row_start;
     std::vector<uint8_t> colors;
-    explicit Observer(Input p):n(p.n),k(p.k),cap(p.cap),masks(std::move(p.masks)),edges(std::move(p.edges)),colors(2*n,255) {
+    explicit Observer(Input p):n(p.n),k(p.k),cap(p.cap),masks(std::move(p.masks)),colors(2*n,255) {
         for(U v=0;v<n;++v) {
             W domain=masks[v];
             colors[2*v]=static_cast<uint8_t>(first(domain));
@@ -743,8 +744,17 @@ struct Observer {
         }
         // Independently derive exactly the original equal-colour conflicts. The
         // observer never receives the solver's implication graph or SCC index.
-        conflicts.reserve(2*edges.size());
-        for(auto edge:edges) {
+        // Bound the row index by the size of the original edge list.
+        if(n+1<=2*p.edges.size()) row_start.resize(n+1);
+        U count=0;
+        for(auto edge:p.edges) {
+            U shared=bits(masks[edge.first]&masks[edge.second]);
+            count+=shared;
+            if(!row_start.empty()) row_start[edge.first+1]+=shared;
+        }
+        for(size_t i=1;i<row_start.size();++i) row_start[i]+=row_start[i-1];
+        conflicts.reserve(count);
+        for(auto edge:p.edges) {
             W shared=masks[edge.first]&masks[edge.second];
             while(shared) {
                 U color=first(shared);shared&=shared-1;
@@ -753,17 +763,24 @@ struct Observer {
                 conflicts.emplace_back(left,right);
             }
         }
-        // Each admitted original edge is unique; each shared colour creates
-        // one distinct forbidden literal pair. Verification scans every pair,
-        // so neither sorting nor duplicate elimination is needed here. Keep
-        // the independently owned original edges sorted for proof-hop lookup.
     }
-    W bytes() const {return 8*W(masks.capacity()+edges.capacity()+conflicts.capacity())+colors.capacity();}
+    W bytes() const {return 8*W(masks.capacity()+conflicts.capacity())+4*W(row_start.capacity())+colors.capacity();}
     bool hop(U a,U b) const {
         U u=a/2,v=b/2;
         if(u==v) return (a%2)==1 && (b%2)==0 && bits(masks[u])==1;
         if(colors[a]==255 || colors[b^1U]==255 || colors[a]!=colors[b^1U]) return false;
-        return std::binary_search(edges.begin(),edges.end(),std::make_pair(std::min(u,v),std::max(u,v)));
+        // Equal colours imply a conflict exactly when the original edge exists.
+        // Projecting the literals back to vertices preserves the input edge order.
+        if(u>v) std::swap(u,v);
+        auto begin=conflicts.begin(),end=conflicts.end();
+        if(!row_start.empty()) {
+            begin+=row_start[u];
+            end=conflicts.begin()+row_start[u+1];
+        }
+        auto it=std::lower_bound(begin,end,std::make_pair(u,v),[](auto pair,auto edge) {
+            return std::make_pair(pair.first/2,pair.second/2)<edge;
+        });
+        return it!=end && it->first/2==u && it->second/2==v;
     }
     bool verify(const std::vector<Pin>& pins,U status,const uint8_t* labels,size_t len,const uint8_t* data,size_t size,
                 ProofScratch* scratch=nullptr) const {

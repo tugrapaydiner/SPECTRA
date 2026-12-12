@@ -241,6 +241,34 @@ def test_memory_lifecycle_concurrency_and_fail_closed(exact_runtime, mode, monke
     with pytest.raises(RuntimeError): session.__enter__()
 
 
+def test_observer_storage_tracks_shared_colours(exact_runtime):
+    edges = tuple((u, v) for u in range(8) for v in range(8, 16))
+
+    def retained(right):
+        p = ExactProblem.create(16, 4, edges, (0b0011,) * 8 + (right,) * 8)
+        with exact_runtime.prepare(p, mode='raw') as session:
+            return session.info['native_observer_array_bytes']
+
+    assert retained(0b1100) < retained(0b0110) < retained(0b0011)
+
+
+def test_proof_hops_require_the_original_edge_in_both_directions(exact_runtime):
+    high = 1 << 63
+    edges = ((0, 2), (0, 4), (0, 6), (2, 4), (2, 7), (5, 7))
+    for n in (8, 32):  # Same edges, with and without many isolated vertices.
+        masks = tuple(high | (1 << (v % 2)) for v in range(n))
+        p = ExactProblem.create(n, 64, edges, masks)
+        with exact_runtime.prepare(p, mode='raw') as session:
+            answer = session.solve(((0, high), (2, high)))
+            assert answer.status == 'UNSAT_VERIFIED'
+            for u, v in itertools.permutations(range(8), 2):
+                pins = ((u, high), (v, high))
+                proof = struct.pack('<4s6I', b'SBP1', 2, 2, 1, 2*u + 1, 2*v, 2*v + 1)
+                expected = (min(u, v), max(u, v)) in edges
+                assert session.check(pins, replace(answer, proof=proof)) == expected
+                assert verify_answer(p, pins, answer.status, b'', proof) == expected
+
+
 def test_observer_rejects_status_and_sat_witness_forgery(exact_runtime):
     p = ExactProblem.create(2, 2, ((0, 1),), (3, 3))
     with exact_runtime.prepare(p) as session:
