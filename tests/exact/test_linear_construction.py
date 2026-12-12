@@ -70,6 +70,22 @@ def test_large_labels_relabelling_and_tile_boundaries(diagnostic, n):
         replay(diagnostic, p, rows[:count])
 
 
+def test_singleton_components_keep_ordered_successors(diagnostic):
+    # Each edge forbids the shared high bit. Vertex zero has many successors
+    # and the last two vertices have none.
+    trap = 1 << 63
+    n = 40
+    edges = [(0, v) for v in range(1, n - 2)] + [(v, v + 1) for v in range(1, n - 3)]
+    problem = ExactProblem.create(n, 64, edges, tuple(trap | (1 << v) for v in range(n)))
+    rows = ((), ((0, trap),), ((0, trap), (3, trap)), ((1, 2), (2, trap))) * 16
+    result = diagnostic.solve_session_packet(exact.pack_session_packet(problem, rows))
+    assert result.info['components'] == 2 * n
+    assert result.info['condensation_arcs'] == 2 * len(edges)
+    assert result.info['bank_kernel'] == 'tile64'
+    assert (result.sat_count, result.unsat_count) == (48, 16)
+    replay(diagnostic, problem, rows)
+
+
 def test_tuple_normalization_precedes_linear_native_construction(diagnostic):
     # Bypass ExactProblem normalization: the native tuple path must still
     # supply canonical edges before building the implication graph.

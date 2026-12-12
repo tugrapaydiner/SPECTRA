@@ -107,6 +107,28 @@ struct CSR {
     }
     W bytes() const {return 4*W(off.capacity()+to.capacity());}
 };
+CSR singleton_dag(const CSR& graph,const std::vector<U>& comp) {
+    // Component IDs are a permutation of the literals, so no edges merge.
+    U count=static_cast<U>(comp.size());
+    CSR dag;
+    dag.off.resize(count+1);
+    dag.to.resize(graph.to.size());
+    std::vector<U> literal(count);
+    for(U v=0;v<count;++v) {
+        literal[comp[v]]=v;
+        dag.off[comp[v]]=graph.off[v+1]-graph.off[v];
+    }
+    // Start at each row's end. Filling backwards leaves the sorted row starts.
+    for(U c=1;c<=count;++c) dag.off[c]+=dag.off[c-1];
+    for(U d=count;d>0;--d) {
+        U row=literal[d-1]^1U;  // The complement's successors give the predecessors.
+        for(U j=graph.off[row];j<graph.off[row+1];++j) {
+            U source=comp[graph.to[j]^1U];
+            dag.to[--dag.off[source]]=d-1;
+        }
+    }
+    return dag;
+}
 std::vector<U> implication_components(const CSR& g) {
     U n=static_cast<U>(g.off.size()-1);
     std::vector<uint8_t> seen(n,0);
@@ -436,10 +458,20 @@ if(mode==4) {
             // Routed mode builds the same ordered DAG from its original-edge
             // bridges below. Sorting both the links and bridges repeats work.
             if(!routed) {
-                std::vector<std::pair<U,U>> links;links.reserve(arcs.size());
-                for(auto e:arcs) if(comp[e.first]!=comp[e.second]) links.emplace_back(comp[e.first],comp[e.second]);
-                std::sort(links.begin(),links.end());links.erase(std::unique(links.begin(),links.end()),links.end());
-                dag=CSR(nc,links);
+                auto sorted_dag=[&]() {
+                    std::vector<std::pair<U,U>> links;links.reserve(arcs.size());
+                    for(auto e:arcs) if(comp[e.first]!=comp[e.second]) links.emplace_back(comp[e.first],comp[e.second]);
+                    std::sort(links.begin(),links.end());links.erase(std::unique(links.begin(),links.end()),links.end());
+                    return CSR(nc,links);
+                };
+                if(nc==2*n) {
+                    dag=singleton_dag(original,comp);
+#if defined(SPECTRA_EXACT_VALIDATE_LINEAR_CSR)
+                    CSR reference=sorted_dag();
+                    if(dag.off!=reference.off || dag.to!=reference.to)
+                        throw std::logic_error("singleton DAG differs from sorted reference");
+#endif
+                } else dag=sorted_dag();
             }
         } else if(!condensed) {std::vector<U>().swap(comp);}
         if(sparse || routed) {
