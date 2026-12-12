@@ -99,6 +99,27 @@ def test_portable_proof_translates_to_shared_student_chain():
         model.explain_unsat((), certificate)
 
 
+def test_explanation_finds_the_named_exclusion_in_reverse_order():
+    model = ExamRepairModel.create(
+        tuple(f"P{i}" for i in range(64)),
+        ("A", "B", "C", "D"),
+        ((12, 13), (12,), (13,), ()),
+        (("P63", "P0"),) * 4,
+        exclusions=(("C", "D"),),
+    )
+    query = model.freeze_event(fixed=(("C", "P63"), ("D", "P63")))
+    certificate = struct.pack("<4sIII3I", b"SBP1", 2, 2, 1, 7, 4, 5)
+    record = model.explain_unsat(query, certificate)
+    assert record["left"]["steps"] == [{
+        "kind": "EXPLICIT_EXCLUSION",
+        "from_exam": "D",
+        "from_period": "P63",
+        "to_exam": "C",
+        "therefore_period": "P0",
+    }]
+    assert record["right"]["nodes"][0]["forced_by_event"] is True
+
+
 def test_empty_domain_proof_names_the_closed_exam():
     model = path_model()
     query = model.freeze_event(closed_periods=("P0", "P1"))

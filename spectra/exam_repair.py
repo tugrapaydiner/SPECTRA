@@ -12,7 +12,9 @@ admission or checked separately; the module never silently drops them.
 """
 from __future__ import annotations
 
+from bisect import bisect_left
 from dataclasses import dataclass
+from itertools import pairwise
 from typing import Iterable, Mapping, Sequence
 
 from .exact_problem import ExactProblem
@@ -199,13 +201,17 @@ class ExamRepairModel:
                     f"{MAX_IDENTIFIER_CHARS} characters"
                 )
 
+    def _periods(self, vertex: int) -> tuple[str, ...]:
+        mask = self.problem.masks[vertex]
+        first = self.period_ids[(mask & -mask).bit_length() - 1]
+        if mask.bit_count() == 1:
+            return (first,)
+        return first, self.period_ids[mask.bit_length() - 1]
+
     @property
     def candidates(self) -> tuple[tuple[str, ...], ...]:
         """Return each exam's admitted candidate periods in colour order."""
-        return tuple(
-            tuple(self.period_ids[index] for index in range(len(self.period_ids)) if mask >> index & 1)
-            for mask in self.problem.masks
-        )
+        return tuple(self._periods(vertex) for vertex in range(self.problem.n))
 
     @property
     def info(self) -> dict:
@@ -344,18 +350,20 @@ class ExamRepairModel:
         if not verify_answer(self.problem, frozen, "UNSAT_VERIFIED", b"", certificate):
             raise ValueError("certificate does not prove this repair event infeasible")
         kind, left, right = decode_proof(certificate, self.problem.n)
-        effective = list(self.problem.masks)
-        for vertex, mask in frozen:
-            effective[vertex] &= mask
         if kind == 1:
             vertex = left[0]
             return {
                 "schema": "spectra.exam_repair.proof.v1",
                 "kind": "EMPTY_DOMAIN",
                 "exam": self.exam_ids[vertex],
-                "original_candidates": list(self.candidates[vertex]),
+                "original_candidates": list(self._periods(vertex)),
                 "remaining_candidates": [],
             }
+        roots = (left[0] // 2, right[0] // 2)
+        effective = {v: self.problem.masks[v] for v in roots}
+        for vertex, mask in frozen:
+            if vertex in effective:
+                effective[vertex] &= mask
         return {
             "schema": "spectra.exam_repair.proof.v1",
             "kind": "FORCED_OPPOSITES" if kind == 2 else "BASE_CONTRADICTION",
@@ -365,9 +373,8 @@ class ExamRepairModel:
 
     def _literal(self, literal: int) -> dict:
         vertex, side = divmod(literal, 2)
-        colors = tuple(index for index in range(self.problem.palette)
-                       if self.problem.masks[vertex] >> index & 1)
-        period = self.period_ids[colors[side]] if side < len(colors) else None
+        periods = self._periods(vertex)
+        period = periods[side] if side < len(periods) else None
         return {
             "literal": literal,
             "exam": self.exam_ids[vertex],
@@ -376,25 +383,24 @@ class ExamRepairModel:
             "side": side,
         }
 
-    def _explain_path(self, path: tuple[int, ...], effective: list[int]) -> dict:
-        reasons = {edge: reason for edge, reason in zip(
-            self.problem.edges, self.conflict_reasons
-        )}
+    def _explain_path(self, path: tuple[int, ...], effective: dict[int, int]) -> dict:
         nodes = [self._literal(literal) for literal in path]
         steps = []
-        for before, after in zip(path, path[1:]):
-            left, right = before // 2, after // 2
+        edges = self.problem.edges
+        for before_node, after_node in pairwise(nodes):
+            left, right = before_node["exam_index"], after_node["exam_index"]
             if left == right:
                 steps.append({
                     "kind": "SINGLETON_DOMAIN",
                     "exam": self.exam_ids[left],
-                    "therefore_period": self._literal(after)["period"],
+                    "therefore_period": after_node["period"],
                 })
                 continue
-            edge = (min(left, right), max(left, right))
-            reason = reasons[edge]
-            before_node = self._literal(before)
-            after_node = self._literal(after)
+            edge = (left, right) if left < right else (right, left)
+            index = bisect_left(edges, edge)  # Reasons follow the sorted original edges.
+            if index == len(edges) or edges[index] != edge:
+                raise ValueError("proof step has no original conflict")
+            reason = self.conflict_reasons[index]
             step = {
                 "kind": "SHARED_STUDENT_CONFLICT" if reason.kind == "shared_student"
                         else "EXPLICIT_EXCLUSION",
