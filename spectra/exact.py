@@ -588,6 +588,7 @@ class _CertifiedBankReplay:
         self.masks = problem.masks
         self.edges = problem.edges
         self.edge_set = frozenset(problem.edges)
+        self._graph_witness: bytes | None = None
         self.choices = tuple(
             (mask.bit_length() - 1,) if mask.bit_count() == 1 else
             ((mask & -mask).bit_length() - 1, mask.bit_length() - 1)
@@ -625,12 +626,15 @@ class _CertifiedBankReplay:
         if code == 1:
             if certificate or len(labels) != self.n:
                 return False
-            for color, choices in zip(labels, self.choices):
-                if color not in choices:
-                    return False
-            for left, right in self.edges:
-                if labels[left] == labels[right]:
-                    return False
+            # Equal labels satisfy the same graph, but pins belong to the current query.
+            if labels != self._graph_witness:
+                for color, choices in zip(labels, self.choices):
+                    if color not in choices:
+                        return False
+                for left, right in self.edges:
+                    if labels[left] == labels[right]:
+                        return False
+                self._graph_witness = labels
             for vertex, allowed in query:
                 if not ((allowed >> labels[vertex]) & 1):
                     return False

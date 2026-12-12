@@ -95,6 +95,27 @@ def test_bank_replay_revalidates_caller_supplied_inputs():
     assert not verify_certified_output(problem, ((),), output)
 
 
+def test_repeated_sat_labels_must_match_every_query_and_problem():
+    problem = tiny_problem()
+    first, second = bytes((0, 1)), bytes((1, 0))
+
+    def bank(*labels):
+        return struct.pack('<4sIQ', b'SCQ2', 2, len(labels)) + b''.join(
+            b'\x01' + pair + bytes(4) for pair in labels
+        )
+
+    queries = ((), ((0, 1),), ((0, 2),))
+    packet = pack_session_packet(problem, queries)
+    assert verify_session_output(packet, bank(first, first, second))
+    assert not verify_session_output(packet, bank(first, first, first))
+    assert not verify_session_output(packet, bank(first, first, bytes((1, 1))))
+    assert not verify_session_output(packet, bank(first, first, bytes((1, 2))))
+
+    restricted = ExactProblem.create(2, 2, ((0, 1),), (1, 3))
+    assert verify_certified_output(problem, ((),), bank(second))
+    assert not verify_certified_output(restricted, ((),), bank(second))
+
+
 def test_session_replay_rejects_malformed_packet_inputs():
     problem = ExactProblem.create(3, 2, ((0, 1), (1, 2)), (0b11,) * 3)
     packet = pack_session_packet(problem, (((0, 1),),))
