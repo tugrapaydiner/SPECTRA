@@ -183,6 +183,34 @@ def test_graph_transfer_order_is_position_balanced():
         assert all(column.count(arm) == 6 for arm in transfer.ARMS)
 
 
+def test_transfer_rejects_boolean_timings():
+    from benchmarks.exact import graph_transfer as transfer
+
+    source = transfer.SOURCES[0]
+    rows = [
+        dict(name=source.name, count=count, orders=transfer.execution_orders(source.name, count),
+             batches={arm: 1 for arm in transfer.ARMS},
+             samples_ns={arm: [100.0] * 30 for arm in transfer.ARMS})
+        for count in transfer.COUNTS
+    ]
+    assert not transfer.summarize(rows, [source])["1024"]["cadical"]["passed"]
+    rows[-1]["samples_ns"]["spectra"] = [True] * 30
+    with pytest.raises(ValueError, match="invalid timing samples"):
+        transfer.summarize(rows, [source])
+
+
+def test_transfer_rejects_invalid_rows_before_replay(tmp_path):
+    from benchmarks.exact import graph_transfer as transfer
+
+    path = tmp_path / "measurements.jsonl"
+    path.write_bytes(b'{"count": 1, "count": 8}\n')
+    with pytest.raises(ValueError, match="duplicate JSON key"):
+        transfer.replay(tmp_path)
+    path.write_bytes(b" " * (1 << 20) + b"{}\n")
+    with pytest.raises(ValueError, match="measurement row too large"):
+        transfer.replay(tmp_path)
+
+
 @pytest.mark.parametrize(('options', 'cohort'), (
     ((), 'networkit'),
     (('--cohort', 'color04'), 'color04'),

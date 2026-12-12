@@ -16,7 +16,7 @@ from typing import NamedTuple
 from urllib.request import urlopen
 import zipfile
 
-from spectra._json import read_bounded
+from spectra._json import decode_bytes, read_bounded
 from spectra.exact import (
     EXACT_API_VERSION, EXACT_NATIVE_ABI, ExactProblem, ExactRuntime,
     build_exact_runtime, decode_certified_output, pack_session_packet,
@@ -90,6 +90,7 @@ LIMITS = {
     1024: ((.10, .20), (.35, .60)),
 }
 CAP = 64 << 20
+_MAX_ROW_BYTES = 1 << 20  # Includes a digest for every call even if all outputs differ.
 
 
 def _seed(text):
@@ -267,17 +268,24 @@ def measure_cell(name, problem, queries, count, solvers, archive):
 
 def summarize(records, sources):
     expected = [(source.name, count) for source in sources for count in COUNTS]
-    if [(row["name"], row["count"]) for row in records] != expected:
+    if len(records) != len(expected):
         raise ValueError("incomplete field")
-    for row in records:
-        if row["orders"] != execution_orders(row["name"], row["count"]) or set(row["samples_ns"]) != set(ARMS):
+    for row, (name, count) in zip(records, expected):
+        if (not isinstance(row, dict) or row.get("name") != name
+                or type(row.get("count")) is not int or row["count"] != count):
+            raise ValueError("unexpected graph or request count")
+        samples = row.get("samples_ns")
+        if (row.get("orders") != execution_orders(name, count)
+                or not isinstance(samples, dict) or set(samples) != set(ARMS)):
             raise ValueError("measurement schedule differs")
-        if (set(row["batches"]) != set(ARMS)
-                or any(type(batch) is not int or not 1 <= batch <= 32 for batch in row["batches"].values())):
+        batches = row.get("batches")
+        if (not isinstance(batches, dict) or set(batches) != set(ARMS)
+                or any(type(batch) is not int or not 1 <= batch <= 32 for batch in batches.values())):
             raise ValueError("invalid calibration batches")
-        if any(len(samples) != 30 or not all(math.isfinite(x) and x > 0 for x in samples)
-               for samples in row["samples_ns"].values()):
-            raise ValueError("invalid timing samples")
+        for times in samples.values():
+            if (not isinstance(times, list) or len(times) != 30
+                    or any(type(x) not in (int, float) or not math.isfinite(x) or x <= 0 for x in times)):
+                raise ValueError("invalid timing samples")
     summary = {}
     for count in COUNTS:
         ratios = {"cadical": [], "fastest_direct": []}
@@ -375,8 +383,17 @@ def _check_original(path, source, problem, queries):
 
 
 def replay(work, sources=SOURCES):
-    with (work / "measurements.jsonl").open(encoding="utf-8") as stream:
-        records = [json.loads(line) for line in stream]
+    records = []
+    with (work / "measurements.jsonl").open("rb") as stream:
+        for _ in range(len(sources) * len(COUNTS)):
+            line = stream.readline(_MAX_ROW_BYTES + 1)
+            if not line:
+                raise ValueError("incomplete field")
+            if len(line) > _MAX_ROW_BYTES:
+                raise ValueError("measurement row too large")
+            records.append(decode_bytes(line))
+        if stream.read(1):
+            raise ValueError("unexpected extra measurement rows")
     ratios = summarize(records, sources)
     lookup = {source.name: source for source in sources}
     checked = arm_answers = 0
