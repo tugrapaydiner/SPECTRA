@@ -183,7 +183,11 @@ def test_graph_transfer_order_is_position_balanced():
         assert all(column.count(arm) == 6 for arm in transfer.ARMS)
 
 
-@pytest.mark.parametrize(('options', 'cohort'), (((), 'networkit'), (('--cohort', 'color04'), 'color04')))
+@pytest.mark.parametrize(('options', 'cohort'), (
+    ((), 'networkit'),
+    (('--cohort', 'color04'), 'color04'),
+    (('--cohort', 'dimacs'), 'dimacs'),
+))
 def test_graph_transfer_reports_unavailable_inputs_before_build(tmp_path, capsys, options, cohort):
     from benchmarks.exact import graph_transfer as transfer
 

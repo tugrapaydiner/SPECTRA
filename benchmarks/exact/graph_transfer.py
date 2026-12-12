@@ -70,7 +70,16 @@ COLOR04 = GraphCollection(
         GraphSource("zeroin.i.3.col", 206, 3540, 29570, "50fd01953ff7dd523b01006079d03f1f5c77dcd7"),  # register allocation
     ),
 )
-COLLECTIONS = {"networkit": NETWORKIT, "color04": COLOR04}
+# One graph from each family in the original DIMACS transfer protocol.
+DIMACS = COLOR04._replace(sources=(
+    GraphSource("DSJC125.1.col", 125, 736, 6107, "ec049e95b3c84bfaa83c69e87ace683b727edb3e"),
+    GraphSource("flat300_26_0.col", 300, 21633, 200731, "06228ae0b31989950d2df4511e1e7c71b612bf9a"),
+    GraphSource("le450_5a.col", 450, 5714, 54471, "24613788f450362d4b05f8df3356e5ea317d8eeb"),
+    GraphSource("miles500.col", 128, 1170, 9810, "c381d2f3336ea345648ba1579076c7b30cd954ce"),
+    GraphSource("queen8_8.col", 64, 728, 5649, "dbd79ba47aa924c698c504a555e02643c651c340"),
+    GraphSource("school1_nsh.col", 352, 14612, 137335, "041289f7ff1d597207b8ff6ecf018681025ec7c7"),
+))
+COLLECTIONS = {"networkit": NETWORKIT, "color04": COLOR04, "dimacs": DIMACS}
 ARMS = ("spectra", "cadical", "direct_auto", "direct_dag", "direct_tile")
 COUNTS = (1, 8, 64, 1024)
 # Each SPECTRA/comparator pair bounds the geometric mean and maximum across the six graphs.
