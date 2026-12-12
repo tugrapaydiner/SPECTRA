@@ -1,13 +1,15 @@
 """Canonical SBC1 packing remains byte-stable and fails closed."""
 from __future__ import annotations
 
+from itertools import repeat
 import struct
 
 import pytest
 
 from spectra.exact import (
     ExactProblem,
-    _pack_canonical_session_packet,
+    pack_frozen_query_bank,
+    pack_query_bank,
     pack_session_packet,
     pack_validated_session_packet,
     unpack_session_packet,
@@ -109,14 +111,46 @@ def test_packet_limits_fail_before_iterating_large_rows_or_pins():
         def __iter__(self):
             raise AssertionError('pin iterator should not be opened')
 
-    with pytest.raises(ValueError, match='supported bound'):
-        pack_session_packet(problem, TooManyRows())
-    with pytest.raises(ValueError, match='supported bound'):
-        pack_session_packet(problem, (TooManyPins(),))
-    with pytest.raises(ValueError, match='supported bound'):
-        _pack_canonical_session_packet(problem, TooManyRows())
-    with pytest.raises(ValueError, match='supported bound'):
-        _pack_canonical_session_packet(problem, (TooManyPins(),))
+    for pack in (pack_session_packet, pack_validated_session_packet, pack_query_bank):
+        with pytest.raises(ValueError, match='supported bound'):
+            pack(problem, TooManyRows())
+        with pytest.raises(ValueError, match='supported bound'):
+            pack(problem, (TooManyPins(),))
+    with pytest.raises(ValueError, match='exceeds'):
+        pack_frozen_query_bank(problem.n, TooManyRows())
+
+
+def test_frozen_bank_stops_at_the_first_excess_row():
+    def rows():
+        yield from repeat((), 1_000_001)
+        raise AssertionError('read past the first excess row')
+
+    with pytest.raises(ValueError, match='exceeds'):
+        pack_frozen_query_bank(1, rows())
+
+
+def test_query_bank_counts_pins_across_unsized_rows():
+    problem = ExactProblem.create(1, 1, (), (1,))
+
+    def pins():
+        yield from repeat((0, 1), 1_000_000)
+        raise AssertionError('read past the first excess pin')
+
+    with pytest.raises(ValueError, match='exceeds'):
+        pack_query_bank(problem, (((0, 1),), pins()))
+
+
+def test_query_writers_preserve_frozen_and_iterable_contracts():
+    problem = ExactProblem.create(2, 2, ((0, 1),), (3, 3))
+    rows = ((), ((1, 1 << 63), (1, 3)), ())
+    expected = struct.pack('<4s9I2Q', b'SBQ1', 3, 2, 0, 0, 0, 2, 2, 1, 1, 1 << 63, 3)
+    assert pack_query_bank(problem, (iter(row) for row in rows)) == expected
+    assert pack_frozen_query_bank(problem.n, iter(rows)) == expected
+    for bad in (([(1, 3)],), (([1, 3],),), (((True, 3),),), (((1, True),),)):
+        with pytest.raises(ValueError):
+            pack_frozen_query_bank(problem.n, bad)
+        with pytest.raises(ValueError):
+            pack_validated_session_packet(problem, bad)
 
 
 def test_empty_domain_proof_with_out_of_range_vertex_fails_cleanly():

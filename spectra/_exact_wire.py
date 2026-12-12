@@ -1,66 +1,84 @@
 """SBQ1 query-bank codec and shared SBC1 restriction columns."""
 from __future__ import annotations
 
+from array import array
 from itertools import pairwise
 import struct
-from typing import Iterable
+import sys
+from typing import Iterable, Sequence
 
 QUERY_BANK_HEADER = struct.Struct('<4sIII')
 QUERY_BANK_MAGIC = b'SBQ1'
+_BANK_LIMIT = 1_000_000
+_BOUND_ERROR = 'query bank exceeds supported bound of one million rows or pins'
+_PIN_ERROR = 'query must contain in-range vertex/uint64-mask pairs'
 
 
-def _checked_query_rows(n: int, rows: Iterable[tuple[tuple[int, int], ...]]
-                        ) -> tuple[tuple[tuple[int, int], ...], ...]:
+def _query_columns(n: int, rows: Iterable[Iterable[Sequence[int]]], *,
+                   frozen: bool) -> tuple[array, array, array]:
+    """Build the little-endian restriction columns shared by SBQ1 and SBC1."""
+    try:
+        if len(rows) > _BANK_LIMIT:  # type: ignore[arg-type]
+            raise ValueError(_BOUND_ERROR)
+    except TypeError:
+        pass  # Unsized inputs are checked as they arrive.
+    except OverflowError:
+        raise ValueError(_BOUND_ERROR) from None
+
+    offsets = array('I', [0])
+    vertices = array('I')
+    masks = array('Q')
+    if offsets.itemsize != 4 or masks.itemsize != 8:
+        raise RuntimeError('platform integer arrays cannot encode query columns')
+
+    for row in rows:
+        if len(offsets) > _BANK_LIMIT:
+            raise ValueError(_BOUND_ERROR)
+        try:
+            if len(row) > _BANK_LIMIT - len(vertices):  # type: ignore[arg-type]
+                raise ValueError(_BOUND_ERROR)
+        except TypeError:
+            pass
+        except OverflowError:
+            raise ValueError(_BOUND_ERROR) from None
+        if frozen and type(row) is not tuple:
+            raise ValueError('frozen query rows must be exact tuples')
+        for pin in row:
+            if len(vertices) == _BANK_LIMIT:
+                raise ValueError(_BOUND_ERROR)
+            if frozen and (type(pin) is not tuple or len(pin) != 2):
+                raise ValueError('frozen query pins must be exact pairs')
+            try:
+                vertex, mask = pin
+            except ValueError:
+                raise ValueError(_PIN_ERROR) from None
+            if (type(vertex) is not int or not 0 <= vertex < n or
+                    type(mask) is not int or not 0 <= mask < 1 << 64):
+                raise ValueError('invalid frozen query pin' if frozen else _PIN_ERROR)
+            vertices.append(vertex)
+            masks.append(mask)
+        offsets.append(len(vertices))
+
+    if sys.byteorder != 'little':
+        offsets.byteswap()
+        vertices.byteswap()
+        masks.byteswap()
+    return offsets, vertices, masks
+
+
+def _pack_query_bank(n: int, rows: Iterable[Iterable[Sequence[int]]], *,
+                     frozen: bool) -> bytes:
     if type(n) is not int or not 0 <= n <= 1_000_000:
         raise ValueError('n must be an exact bounded nonnegative integer')
-    checked = []
-    for row in rows:
-        if type(row) is not tuple:
-            raise ValueError('frozen query rows must be exact tuples')
-        copied = []
-        for pin in row:
-            if type(pin) is not tuple or len(pin) != 2:
-                raise ValueError('frozen query pins must be exact pairs')
-            vertex, allowed = pin
-            if (type(vertex) is not int or not 0 <= vertex < n or
-                    type(allowed) is not int or not 0 <= allowed < 1 << 64):
-                raise ValueError('invalid frozen query pin')
-            copied.append((vertex, allowed))
-        checked.append(tuple(copied))
-    return tuple(checked)
+    offsets, vertices, masks = _query_columns(n, rows, frozen=frozen)
+    header = QUERY_BANK_HEADER.pack(QUERY_BANK_MAGIC, len(offsets) - 1, len(vertices), 0)
+    return b''.join((header, offsets, vertices, masks))
 
 
 def pack_frozen_query_bank(n: int,
                            rows: Iterable[tuple[tuple[int, int], ...]]) -> bytes:
-    """Serialize already-frozen rows while independently rechecking pin syntax.
-
-    This avoids rebuilding and sorting the fixed graph after :class:`Case` has
-    already admitted it. It does not trust query contents: exact tuple geometry,
-    integer types, uint64 masks, and original-vertex bounds are checked again.
-    """
-    rows = _checked_query_rows(n, rows)
-    if len(rows) > 1_000_000:
-        raise ValueError('query bank exceeds one million rows')
-    pins = sum(map(len, rows))
-    if pins > 1_000_000:
-        raise ValueError('query bank exceeds one million pins')
-    size = QUERY_BANK_HEADER.size + 4 * (len(rows) + 1) + 12 * pins
-    payload = bytearray(size)
-    QUERY_BANK_HEADER.pack_into(payload, 0, QUERY_BANK_MAGIC, len(rows), pins, 0)
-    offset_at = QUERY_BANK_HEADER.size
-    vertex_at = offset_at + 4 * (len(rows) + 1)
-    mask_at = vertex_at + 4 * pins
-    cursor = 0
-    struct.pack_into('<I', payload, offset_at, 0)
-    for index, row in enumerate(rows):
-        for vertex, allowed in row:
-            struct.pack_into('<I', payload, vertex_at + 4 * cursor, vertex)
-            struct.pack_into('<Q', payload, mask_at + 8 * cursor, allowed)
-            cursor += 1
-        struct.pack_into('<I', payload, offset_at + 4 * (index + 1), cursor)
-    if cursor != pins:
-        raise AssertionError('query bank pin accounting differs')
-    return bytes(payload)
+    """Pack SBQ1 from exact tuple rows, checking every pin against the vertex count."""
+    return _pack_query_bank(n, rows, frozen=True)
 
 
 def unpack_query_bank(payload: bytes, n: int) -> tuple[tuple[tuple[int, int], ...], ...]:
@@ -73,7 +91,7 @@ def unpack_query_bank(payload: bytes, n: int) -> tuple[tuple[tuple[int, int], ..
     expected = QUERY_BANK_HEADER.size + 4 * (count + 1) + 12 * pins
     if magic != QUERY_BANK_MAGIC or reserved != 0 or expected != len(payload):
         raise ValueError('query bank header or length differs')
-    if count > 1_000_000 or pins > 1_000_000:
+    if count > _BANK_LIMIT or pins > _BANK_LIMIT:
         raise ValueError('query bank count exceeds supported bound')
     return _unpack_query_rows(payload, n, count, pins, QUERY_BANK_HEADER.size, session=False)
 

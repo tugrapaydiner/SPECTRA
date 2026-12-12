@@ -6,7 +6,6 @@ checked against the original graph, domains, and current restrictions.
 """
 from __future__ import annotations
 
-from array import array
 from bisect import bisect_left
 from dataclasses import dataclass
 import hashlib
@@ -24,7 +23,7 @@ from typing import Iterable, Iterator, Sequence
 
 from .exact_problem import ExactProblem
 from ._exact_wire import (
-    _checked_query_rows, _unpack_query_rows,
+    _pack_query_bank, _query_columns, _unpack_query_rows,
     pack_frozen_query_bank, unpack_query_bank,
 )
 from .exact_proof import _proof_header, decode_proof, verify_answer
@@ -149,106 +148,22 @@ def pack_query_bank(problem: ExactProblem,
     independently. Packing is real endpoint work and must be charged when an
     ordinary Python request bank is the advertised input.
     """
-    p = ExactProblem.create(problem.n, problem.palette,
-                                 problem.edges, problem.masks)
-    rows = tuple(p.freeze_query(query) for query in queries)
-    return pack_frozen_query_bank(p.n, rows)
-
-
-def _finish_session_packet(problem: ExactProblem, row_count: int,
-                           offsets: array, vertices: array, allowed: array) -> bytes:
-    pins = len(vertices)
-    if (len(offsets) != row_count + 1 or len(allowed) != pins
-            or offsets[-1] != pins):
-        raise AssertionError('session packet array accounting differs')
-    if offsets.itemsize != 4 or vertices.itemsize != 4 or allowed.itemsize != 8:
-        raise RuntimeError('platform integer arrays cannot encode SBC1')
-    if sys.byteorder != 'little':
-        offsets.byteswap()
-        vertices.byteswap()
-        allowed.byteswap()
-
-    fixed = problem._sbc1_fixed
-    expected_fixed = 8 * problem.n + 8 * len(problem.edges)
-    if len(fixed) != expected_fixed:
-        raise AssertionError('admitted fixed-graph bytes differ')
-    payload = b''.join((
-        SESSION_PACKET_HEADER.pack(
-            SESSION_PACKET_MAGIC, problem.n, problem.palette,
-            len(problem.edges), row_count, pins, 0, 0,
-        ),
-        fixed,
-        offsets.tobytes(),
-        vertices.tobytes(),
-        allowed.tobytes(),
-    ))
-    expected = (SESSION_PACKET_HEADER.size + expected_fixed
-                + 4 * (row_count + 1) + 12 * pins)
-    if len(payload) != expected:
-        raise AssertionError('session packet byte accounting differs')
-    return payload
+    p = ExactProblem.create(problem.n, problem.palette, problem.edges, problem.masks)
+    return _pack_query_bank(p.n, queries, frozen=False)
 
 
 def _pack_admitted_session_packet(problem: ExactProblem,
-                                  queries: Iterable[Iterable[Sequence[int]]]) -> bytes:
-    """Validate and serialize one request bank in a single pin pass."""
-    try:
-        row_hint = len(queries)  # type: ignore[arg-type]
-    except TypeError:
-        row_hint = None
-    if row_hint is not None and row_hint > 1_000_000:
-        raise ValueError('session packet query bank exceeds supported bound')
-
-    offsets = array('I', [0])
-    vertices = array('I')
-    allowed = array('Q')
-    row_count = 0
-    for query in queries:
-        row_count += 1
-        if row_count > 1_000_000:
-            raise ValueError('session packet query bank exceeds supported bound')
-        try:
-            pin_hint = len(query)  # type: ignore[arg-type]
-        except TypeError:
-            pin_hint = None
-        if pin_hint is not None and pin_hint > 1_000_000 - len(vertices):
-            raise ValueError('session packet query bank exceeds supported bound')
-        for item in query:
-            pair = item if type(item) is tuple else tuple(item)
-            if len(pair) != 2:
-                raise ValueError(
-                    'query must contain in-range vertex/uint64-mask pairs'
-                )
-            vertex, mask = pair
-            if (type(vertex) is not int or not 0 <= vertex < problem.n
-                    or type(mask) is not int or not 0 <= mask < 1 << 64):
-                raise ValueError(
-                    'query must contain in-range vertex/uint64-mask pairs'
-                )
-            if len(vertices) == 1_000_000:
-                raise ValueError('session packet query bank exceeds supported bound')
-            vertices.append(vertex)
-            allowed.append(mask)
-        offsets.append(len(vertices))
-    return _finish_session_packet(problem, row_count, offsets, vertices, allowed)
-
-
-def _pack_canonical_session_packet(
-        problem: ExactProblem,
-        rows: tuple[tuple[tuple[int, int], ...], ...]) -> bytes:
-    """Serialize already checked immutable rows without a second validation pass."""
-    if len(rows) > 1_000_000:
-        raise ValueError('session packet query bank exceeds supported bound')
-    offsets = array('I', [0])
-    vertices = array('I')
-    allowed = array('Q')
-    for row in rows:
-        if len(row) > 1_000_000 - len(vertices):
-            raise ValueError('session packet query bank exceeds supported bound')
-        vertices.extend(vertex for vertex, _ in row)
-        allowed.extend(mask for _, mask in row)
-        offsets.append(len(vertices))
-    return _finish_session_packet(problem, len(rows), offsets, vertices, allowed)
+                                  queries: Iterable[Iterable[Sequence[int]]], *,
+                                  frozen: bool) -> bytes:
+    offsets, vertices, masks = _query_columns(problem.n, queries, frozen=frozen)
+    fixed = problem._sbc1_fixed
+    if len(fixed) != 8 * (problem.n + len(problem.edges)):
+        raise AssertionError('admitted fixed-graph bytes differ')
+    header = SESSION_PACKET_HEADER.pack(
+        SESSION_PACKET_MAGIC, problem.n, problem.palette,
+        len(problem.edges), len(offsets) - 1, len(vertices), 0, 0,
+    )
+    return b''.join((header, fixed, offsets, vertices, masks))
 
 
 def pack_session_packet(problem: ExactProblem,
@@ -257,7 +172,7 @@ def pack_session_packet(problem: ExactProblem,
     admitted = problem if type(problem) is ExactProblem else ExactProblem.create(
         problem.n, problem.palette, problem.edges, problem.masks
     )
-    return _pack_admitted_session_packet(admitted, queries)
+    return _pack_admitted_session_packet(admitted, queries, frozen=False)
 
 
 def pack_validated_session_packet(problem: ExactProblem,
@@ -291,16 +206,7 @@ def pack_validated_session_packet(problem: ExactProblem,
                 (previous is not None and edge <= previous)):
             raise ValueError('session packet edges must be sorted unique pairs')
         previous = edge
-    rows = _checked_query_rows(n, rows)
-    pins = sum(map(len, rows))
-    if len(rows) > 1_000_000 or pins > 1_000_000:
-        raise ValueError('session packet query bank exceeds supported bound')
-    payload = _pack_canonical_session_packet(problem, rows)
-    expected = (SESSION_PACKET_HEADER.size + 8 * n + 8 * len(problem.edges) +
-                4 * (len(rows) + 1) + 12 * pins)
-    if len(payload) != expected:
-        raise AssertionError('session packet byte accounting differs')
-    return payload
+    return _pack_admitted_session_packet(problem, rows, frozen=True)
 
 
 def unpack_session_packet(payload: bytes) -> tuple[ExactProblem,
