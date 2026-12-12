@@ -49,6 +49,9 @@ def test_conflict_core_requires_explicit_scope_acknowledgement():
     candidates = ((0, 1), (0, 2), (1, 2))
     with pytest.raises(ValueError, match="would ignore"):
         instance.conflict_core(candidates)
+    for flag in ("false", 1):
+        with pytest.raises(ValueError, match="would ignore"):
+            instance.conflict_core(candidates, acknowledge_ignored_constraints=flag)
     core = instance.conflict_core(candidates, acknowledge_ignored_constraints=True)
     # Exam 0/1 share student 2; exam 0/2 have explicit EXCLUSION.
     assert core.model.problem.edges == ((0, 1), (0, 2))
@@ -57,6 +60,16 @@ def test_conflict_core_requires_explicit_scope_acknowledgement():
     )
     assert core.info["schema"] == "spectra.itc2007.conflict_core.v1"
     assert "not a complete ITC 2007 timetable" in core.info["claim_boundary"]
+
+
+def test_conflict_core_stops_at_the_first_excess_period():
+    def row():
+        yield from (0, 1, 2)
+        raise AssertionError("read beyond the third period")
+
+    instance = parse_itc2007_exam(FIXTURE)
+    with pytest.raises(ValueError, match="one or two"):
+        instance.conflict_core((row(), (0,), (2,)), acknowledge_ignored_constraints=True)
 
 
 def test_duration_check_rejects_unapproved_short_period():
