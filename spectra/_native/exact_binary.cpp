@@ -175,20 +175,12 @@ struct SolverBank {
         for(U i=0;i<pins;++i) if(load32(data,vertices_at+4*W(i))>=n)
             throw Invalid("SBQ1 solver vertex outside graph");
     }
-    U begin(U row) const {return load32(data,offsets_at+4*W(row));}
-    U end(U row) const {return load32(data,offsets_at+4*W(row+1));}
     U query_count() const {return count;}
     U pin_count() const {return pins;}
-    U row_begin(U index) const {return begin(index);}
-    U row_end(U index) const {return end(index);}
+    U row_begin(U index) const {return load32(data,offsets_at+4*W(index));}
+    U row_end(U index) const {return load32(data,offsets_at+4*W(index+1));}
     U pin_vertex(U index) const {return load32(data,vertices_at+4*W(index));}
     W pin_allowed(U index) const {return load64(data,masks_at+8*W(index));}
-    std::vector<Pin> row(U index) const {
-        U first_pin=begin(index),last_pin=end(index);std::vector<Pin> result;result.reserve(last_pin-first_pin);
-        for(U i=first_pin;i<last_pin;++i)
-            result.push_back({load32(data,vertices_at+4*W(i)),load64(data,masks_at+8*W(i))});
-        return result;
-    }
 };
 
 struct ObserverBank {
@@ -213,13 +205,12 @@ struct ObserverBank {
         for(U i=0;i<total;++i) if(load32(payload,vertices+4*W(i))>=n)
             throw Invalid("SBQ1 observer vertex outside graph");
     }
-    std::vector<Pin> row(U index) const {
+    void read_row(U index,std::vector<Pin>& result) const {
         U begin=load32(payload,table+4*W(index));
         U finish=load32(payload,table+4*W(index+1));
-        std::vector<Pin> result;result.reserve(finish-begin);
+        result.resize(finish-begin);
         for(U i=begin;i<finish;++i)
-            result.push_back({load32(payload,vertices+4*W(i)),load64(payload,masks+8*W(i))});
-        return result;
+            result[i-begin]={load32(payload,vertices+4*W(i)),load64(payload,masks+8*W(i))};
     }
     U query_count() const {return rows;}
     U pin_count() const {return total;}
@@ -280,13 +271,6 @@ struct SolverSessionPacket {
     U row_end(U index) const {return load32(data,offsets_at+4*W(index+1));}
     U pin_vertex(U index) const {return load32(data,vertices_at+4*W(index));}
     W pin_allowed(U index) const {return load64(data,allowed_at+8*W(index));}
-    std::vector<Pin> row(U index) const {
-        U begin=row_begin(index),end=row_end(index);
-        std::vector<Pin> result;result.reserve(end-begin);
-        for(U i=begin;i<end;++i)
-            result.push_back({load32(data,vertices_at+4*W(i)),load64(data,allowed_at+8*W(i))});
-        return result;
-    }
     Input take_input(W cap) {return Input(n,k,std::move(original_edges),std::move(original_masks),cap);}
 };
 
@@ -337,12 +321,11 @@ struct ObserverSessionPacket {
     }
     U query_count() const {return rows;}
     U pin_count() const {return total;}
-    std::vector<Pin> row(U index) const {
+    void read_row(U index,std::vector<Pin>& result) const {
         U begin=load32(payload,offset_table+4*W(index)),end=load32(payload,offset_table+4*W(index+1));
-        std::vector<Pin> result;result.reserve(end-begin);
+        result.resize(end-begin);
         for(U i=begin;i<end;++i)
-            result.push_back({load32(payload,vertex_table+4*W(i)),load64(payload,mask_table+8*W(i))});
-        return result;
+            result[i-begin]={load32(payload,vertex_table+4*W(i)),load64(payload,mask_table+8*W(i))};
     }
     Input take_input(W cap) {return Input(vertices_count,palette_size,std::move(edges),std::move(domains),cap);}
 };
@@ -352,11 +335,11 @@ struct Index {
     W max_proof_bytes=20;  // Edgeless inputs can only produce the one-vertex empty-domain proof.
     const char* auto_reason="explicit_mode";
     std::vector<W> masks;
-    std::vector<uint8_t> lo,hi,base;
+    std::vector<uint8_t> lo,hi,base_labels;
     std::vector<U> comp,opposite;
     std::vector<U> inward,outward,representative,cross_from,cross_to;
     CSR original,dag;
-    Index(Input p,U mode,U bank_size=0,U bank_pins=0):n(p.n),k(p.k),condensed(mode!=0),sparse(mode==2),routed(mode==3),cap(p.cap),masks(std::move(p.masks)),lo(n),hi(n,255),base(n) {
+    Index(Input p,U mode,U bank_size=0,U bank_pins=0):n(p.n),k(p.k),condensed(mode!=0),sparse(mode==2),routed(mode==3),cap(p.cap),masks(std::move(p.masks)),lo(n),hi(n,255),base_labels(n) {
         std::vector<std::pair<U,U>> arcs;arcs.reserve(4*p.edges.size()+n);
         for(U v=0;v<n;++v) {lo[v]=first(masks[v]);W h=masks[v] & (masks[v]-1);
             if(h) hi[v]=first(h); else arcs.emplace_back(2*v+1,2*v);
@@ -398,7 +381,7 @@ struct Index {
         comp=components(original,reverse);
         for(U c:comp) nc=std::max(nc,c+1);
         for(U v=0;v<n;++v) {if(comp[2*v]==comp[2*v+1] && bad==NIL) bad=v;
-            base[v]=static_cast<uint8_t>(comp[2*v]<comp[2*v+1]);
+            base_labels[v]=comp[2*v]<comp[2*v+1]?hi[v]:lo[v];
         }
 if(mode==4) {
     // Structural auto policy v11. Raw handles tiny, contradictory,
@@ -500,7 +483,7 @@ if(mode==4) {
             } else original=CSR(2*n,keep); // release dense original solver adjacency
         }
     }
-    W bytes() const {return 8*W(masks.capacity())+lo.capacity()+hi.capacity()+base.capacity()+
+    W bytes() const {return 8*W(masks.capacity())+lo.capacity()+hi.capacity()+base_labels.capacity()+
         4*W(comp.capacity()+opposite.capacity())+original.bytes()+dag.bytes()+routing_bytes();}
     W routing_bytes() const {return 4*W(inward.capacity()+outward.capacity()+representative.capacity()+cross_from.capacity()+cross_to.capacity());}
     std::vector<U> within(U from,U target,Answer& answer) const {
@@ -599,14 +582,13 @@ if(mode==4) {
         }
         return false;
     }
-    Answer solve(const std::vector<Pin>& pins,
+    Answer solve(std::vector<Pin>& restrictions,std::vector<U>& seeds,
                  const std::vector<uint8_t>* known_base_proof=nullptr) const {
         Answer answer;
         // Give every exact mode the same sparse request preparation, including
         // the cheap raw control. All pins were validated before this function.
-        auto restrictions=pins;
         std::sort(restrictions.begin(),restrictions.end(),[](Pin a,Pin b){return a.vertex<b.vertex;});
-        std::vector<U> seeds;seeds.reserve(std::min<W>(pins.size(),n));
+        seeds.clear();seeds.reserve(std::min<W>(restrictions.size(),n));
         for(size_t i=0;i<restrictions.size();) {
             U v=restrictions[i].vertex;W domain=masks[v];
             do {domain&=restrictions[i++].allowed;} while(i<restrictions.size() && restrictions[i].vertex==v);
@@ -621,6 +603,10 @@ if(mode==4) {
             }
             auto a=path(2*bad,2*bad+1,answer),b=path(2*bad+1,2*bad,answer);
             answer.certificate=proof(3,a,b);return answer;
+        }
+        if(seeds.empty()) {
+            answer.labels=base_labels;  // No restriction changed an original domain.
+            return answer;
         }
         return solve_roots(seeds);
     }
@@ -662,7 +648,7 @@ if(mode==4) {
         answer.labels.resize(n);
         for(U v=0;v<n;++v) {bool l=condensed?reached[comp[2*v]]:parent[2*v]!=NIL;
             bool h=condensed?reached[comp[2*v+1]]:parent[2*v+1]!=NIL;
-            U side=l?0:(h?1:base[v]);answer.labels[v]=side?hi[v]:lo[v];
+            answer.labels[v]=l?lo[v]:(h?hi[v]:base_labels[v]);
         }
         return answer;
     }
@@ -765,6 +751,7 @@ struct Observer {
         const uint8_t* last_labels=nullptr;  // The serialized bank is immutable throughout this call.
         const uint8_t* zero_labels=nullptr;
         ProofScratch proof_scratch; // call-local, also for concurrent observer use
+        std::vector<Pin> pins;
         for(U first_row=0;first_row<rows;first_row+=64) {
             U lanes=std::min<U>(64,rows-first_row);W sat_mask=0;
             std::fill(selected.begin(),selected.end(),0);
@@ -773,7 +760,7 @@ struct Observer {
                 U status=output[at];const uint8_t* labels=output+at+1;
                 U length=load32(output,at+1+W(n));at+=W(n)+5;
                 if(W(length)>size-at) return false;
-                auto pins=bank.row(first_row+lane);
+                bank.read_row(first_row+lane,pins);
                 if(status==1) {
                     if(length) return false;
                     // A previous model can represent this row only if it also satisfies these pins.
@@ -1101,7 +1088,7 @@ BankResult run_rows(Index& solver,Observer& observer,const SolverRows& solver_ro
                 for(U v=0;v<solver.n;++v) {
                     W low=reached[solver.comp[2*v]],high=reached[solver.comp[2*v+1]];
                     if(low&high&sat_lanes) throw std::logic_error("SAT bit lane retains contradiction");
-                    high_choices[v]=(high|(solver.base[v]?~low:0))&sat_lanes;
+                    high_choices[v]=(high|(solver.base_labels[v]==solver.hi[v]?~low:0))&sat_lanes;
                 }
             }
             for(U lane=0;lane<lanes;++lane) {
@@ -1139,8 +1126,14 @@ BankResult run_rows(Index& solver,Observer& observer,const SolverRows& solver_ro
         // request-dependent contradictions or share mutable state across calls.
         // The observer independently checks every emitted copy below.
         std::vector<uint8_t> base_proof;
+        std::vector<Pin> restrictions;
+        std::vector<U> seeds;
         for(U row=0;row<count;++row) {
-            Answer answer=solver.solve(solver_rows.row(row),&base_proof);
+            U begin=solver_rows.row_begin(row),end=solver_rows.row_end(row);
+            restrictions.resize(end-begin);
+            for(U i=begin;i<end;++i)
+                restrictions[i-begin]={solver_rows.pin_vertex(i),solver_rows.pin_allowed(i)};
+            Answer answer=solver.solve(restrictions,seeds,&base_proof);
             if(row+1<count && solver.bad!=NIL && base_proof.empty() && answer.certificate.size()>=16
                     && load32(answer.certificate.data(),4)==3)
                 base_proof=answer.certificate;
@@ -1192,7 +1185,7 @@ PyObject* solve(PyObject*,PyObject* args) {
     PyObject *h,*q;
     if(!PyArg_ParseTuple(args,"OO",&h,&q)) return nullptr;
     try {auto* x=handle<Index>(h,SOLVER);auto pins=read_query(q,x->n,x->cap);Answer a;
-        {Released guard;a=x->solve(pins);}
+        {Released guard;std::vector<U> seeds;a=x->solve(pins,seeds);}
         PyObject* labels=PyBytes_FromStringAndSize(reinterpret_cast<const char*>(a.labels.data()),static_cast<Py_ssize_t>(a.labels.size()));
         if(!labels) return nullptr;
         PyObject* cert=PyBytes_FromStringAndSize(reinterpret_cast<const char*>(a.certificate.data()),static_cast<Py_ssize_t>(a.certificate.size()));

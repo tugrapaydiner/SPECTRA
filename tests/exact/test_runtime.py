@@ -287,7 +287,8 @@ def test_batched_bank_matches_individually_checked_answers(exact_runtime, mode):
         ((0, 1), (1, 2), (2, 3), (3, 4), (4, 5), (5, 6), (6, 7), (0, 7)),
         (3, 6, 5, 3, 6, 5, 3, 6))
     queries = ((), ((0, 1),), ((0, 1), (7, 2)), ((3, 0),),
-               ((2, 1), (2, 4)), ((4, 2), (5, 4)), ((7, 1 << 63),))
+               ((2, 1), (2, 4)), ((4, 2), (5, 4)), ((7, 1 << 63),),
+               ((7, 1), (2, 4), (7, 2), (2, 1)), (), ((1, 4),), ())
     packet = pack_query_bank(p, queries)
     assert unpack_query_bank(packet, p.n) == queries
     with exact_runtime.prepare(p, mode=mode) as session:
@@ -301,6 +302,7 @@ def test_batched_bank_matches_individually_checked_answers(exact_runtime, mode):
             single = session.solve(query)
             assert decision == (single.status == 'SAT_VERIFIED')
             assert labels == (single.labels if decision else bytes(p.n))
+            assert proof == single.proof
             assert verify_answer(p, query, single.status, labels if decision else b'', proof)
 
 
