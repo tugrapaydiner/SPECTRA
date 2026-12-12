@@ -667,6 +667,25 @@ def test_impossible_graph_bank_keeps_current_request_proofs(exact_runtime, mode)
                                              mode=mode).sat_count == 65
 
 
+def test_unaligned_packet_masks_and_proof_words(exact_runtime):
+    high = 1 << 63
+    p = ExactProblem.create(258, 64, ((1, 256),), (1 | high,) * 258)
+    rows = (((256, high),), ((1, high), (256, high)), ())
+    packet = pack_session_packet(p, rows)
+    bank = pack_query_bank(p, rows)
+    assert len(packet) % 8 == len(bank) % 8 == 4  # Both end with 64-bit masks.
+    result = exact_runtime.solve_session_packet(packet, mode='raw')
+    assert result.output.index(b'SBP1') % 4 != 0
+    with exact_runtime.prepare(p, mode='raw') as session:
+        assert session.solve_bank(bank).output == result.output
+        assert session.check_bank(bank, result.output)
+        answers = decode_certified_output(result.output, p.n, len(rows))
+        assert [sat for sat, _, _ in answers] == [1, 0, 1]
+        assert answers[0][1][256] == 63
+        assert answers[1][2] == session.solve(rows[1]).proof
+        assert verify_answer(p, rows[1], 'UNSAT_VERIFIED', b'', answers[1][2])
+
+
 def test_prepared_session_packet_rejects_every_corrupted_region(exact_runtime):
     p = ExactProblem.create(4, 2, ((0, 1), (1, 2), (2, 3)), (3,) * 4)
     queries = ((), ((0, 1),), ((0, 1), (3, 1)), ((1, 0),))

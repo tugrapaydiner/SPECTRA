@@ -160,8 +160,18 @@ std::vector<U> implication_components(const CSR& g) {
 }
 void word(std::vector<uint8_t>& out,U x) {for(U j=0;j<4;++j) out.push_back(static_cast<uint8_t>(x>>(8*j)));}
 void qword(std::vector<uint8_t>& out,W x) {for(U j=0;j<8;++j) out.push_back(static_cast<uint8_t>(x>>(8*j)));}
-U load32(const uint8_t* data,size_t at) {U x=0;for(U j=0;j<4;++j)x|=U(data[at+j])<<(8*j);return x;}
-W load64(const uint8_t* data,size_t at) {W x=0;for(U j=0;j<8;++j)x|=W(data[at+j])<<(8*j);return x;}
+template<class T>
+T load_le(const uint8_t* data,size_t at) {
+    T value=0;
+#if PY_LITTLE_ENDIAN
+    std::memcpy(&value,data+at,sizeof(value));  // Packet fields can be unaligned.
+#else
+    for(size_t j=0;j<sizeof(value);++j) value|=T(data[at+j])<<(8*j);
+#endif
+    return value;
+}
+U load32(const uint8_t* data,size_t at) {return load_le<U>(data,at);}
+W load64(const uint8_t* data,size_t at) {return load_le<W>(data,at);}
 // Short proofs use literal lists without allocating temporary path vectors.
 template<class Path=std::initializer_list<U>>
 std::vector<uint8_t> proof(U kind,const Path& a,const Path& b) {
@@ -794,7 +804,7 @@ struct Observer {
             return true;
         }
         if(status!=0 || len || size<16 || std::memcmp(data,"SBP1",4)) return false;
-        auto get=[data](size_t at)->U {U value=0;for(U j=0;j<4;++j) value|=U(data[at+j])<<(8*j);return value;};
+        auto get=[data](size_t at) {return load32(data,at);};
         U kind=get(4), na=get(8),nb=get(12);
         if(W(16)+4*(W(na)+nb)!=size || na>2*W(n)+1 || nb>2*W(n)) return false;
         // Proof checks need only the cited original root domains, not an
