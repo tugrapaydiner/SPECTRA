@@ -13,12 +13,9 @@ import importlib.util
 import json
 from pathlib import Path
 import platform
-import shutil
 import struct
-import subprocess
 import sys
 import sysconfig
-import tempfile
 import threading
 import time
 from typing import Iterable, Iterator, Sequence
@@ -48,6 +45,10 @@ def build_exact_runtime(directory: Path, *, compiler: str | None = None,
     Windows needs a configured MSVC x64 developer prompt and CPython import
     libraries. Sanitizer builds remain Linux-only. No compiler is installed here.
     """
+    import shutil
+    import subprocess
+    import tempfile
+
     windows = sys.platform == 'win32'
     if sys.platform not in ('linux', 'win32'):
         raise NotImplementedError('native builder supports Linux and Windows x64')
