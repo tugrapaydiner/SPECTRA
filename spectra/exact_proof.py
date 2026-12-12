@@ -11,7 +11,7 @@ import struct
 HEADER = struct.Struct('<4sIII')
 
 
-def decode_proof(payload: bytes, n: int) -> tuple[int, tuple[int, ...], tuple[int, ...]]:
+def _proof_header(payload: bytes, n: int) -> tuple[int, int, int]:
     if type(n) is not int or not 0 <= n <= 100_000:
         raise ValueError('invalid original variable count')
     if type(payload) is not bytes or not HEADER.size <= len(payload) <= 20 + 16*n:
@@ -27,8 +27,14 @@ def decode_proof(payload: bytes, n: int) -> tuple[int, tuple[int, ...], tuple[in
             raise ValueError('path size outside original literal count')
     else:
         raise ValueError('unsupported proof kind')
-    values = tuple(value[0] for value in struct.iter_unpack('<I', payload[HEADER.size:]))
-    return kind, values[:left], values[left:]
+    return kind, left, right
+
+
+def decode_proof(payload: bytes, n: int) -> tuple[int, tuple[int, ...], tuple[int, ...]]:
+    kind, left, right = _proof_header(payload, n)
+    first = struct.unpack_from(f'<{left}I', payload, HEADER.size)
+    second = struct.unpack_from(f'<{right}I', payload, HEADER.size + 4 * left)
+    return kind, first, second
 
 
 def verify_answer(problem, query, status: str, labels: bytes, certificate: bytes) -> bool:
