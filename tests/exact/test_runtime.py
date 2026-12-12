@@ -306,6 +306,23 @@ def test_batched_bank_matches_individually_checked_answers(exact_runtime, mode):
             assert verify_answer(p, query, single.status, labels if decision else b'', proof)
 
 
+def test_raw_bank_resets_paths_after_early_conflicts(exact_runtime):
+    high = 1 << 63
+    p = ExactProblem.create(12, 64, tuple((v, v + 1) for v in range(8)), (1 | high,) * 12)
+    queries = ((), ((0, 1), (6, high)), ((9, 1),), ((0, high),), ((0, 1), (1, 1)),
+               ((10, 0),), ((8, 1),), ((9, high), (11, 1)), ())
+    with exact_runtime.prepare(p, mode='raw') as session:
+        for rows in (queries, queries[::-1]):
+            bank = session.solve_bank(pack_query_bank(p, rows))
+            assert bank.unsat_count == 3
+            for query, (sat, labels, proof) in zip(rows, decode_certified_output(bank.output, p.n, len(rows))):
+                single = session.solve(query)
+                assert sat == (single.status == 'SAT_VERIFIED')
+                assert labels == (single.labels if sat else bytes(p.n))
+                assert proof == single.proof
+                assert verify_answer(p, query, single.status, single.labels, proof)
+
+
 def test_batched_packet_and_serialized_output_fail_closed(exact_runtime):
     p = ExactProblem.create(4, 2, ((0, 1), (1, 2), (2, 3)), (3,) * 4)
     queries = ((), ((0, 1),), ((0, 1), (3, 1)), ((1, 0),))

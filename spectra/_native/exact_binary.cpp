@@ -363,6 +363,9 @@ struct ObserverSessionPacket {
     Input take_input(W cap) {return Input(vertices_count,palette_size,std::move(edges),std::move(domains),cap);}
 };
 struct Answer {bool sat=true;std::vector<uint8_t> labels,certificate;W visits=0,arcs=0;};
+struct SearchScratch {
+    std::vector<U> seeds,parent,queue;
+};
 struct Index {
     U n,k,nc=0,bad=NIL;bool condensed,sparse,routed;W cap;W full_arcs=0;
     W max_proof_bytes=20;  // Edgeless inputs can only produce the one-vertex empty-domain proof.
@@ -593,10 +596,16 @@ if(mode==4) {
         if(parent[target]==NIL) throw std::logic_error("base contradiction path missing");
         return trace(parent,target);
     }
-    bool raw_closure(const std::vector<U>& seeds,std::vector<U>& parent,Answer& a) const {
+    bool raw_closure(SearchScratch& search,Answer& a) const {
         if(routed) throw std::logic_error("routed proofs must not invoke original-graph search");
-        parent.assign(2*n,NIL);std::vector<U> queue;queue.reserve(2*n);U conflict=NIL;
-        for(U v:seeds) if(parent[v]==NIL) {parent[v]=v;queue.push_back(v);
+        auto& parent=search.parent;
+        auto& queue=search.queue;
+        // Every parent written by the previous search was queued, even on early conflict.
+        if(parent.empty()) {parent.assign(2*n,NIL);queue.reserve(2*n);}
+        else for(U v:queue) parent[v]=NIL;
+        queue.clear();
+        U conflict=NIL;
+        for(U v:search.seeds) if(parent[v]==NIL) {parent[v]=v;queue.push_back(v);
             if(parent[v^1U]!=NIL) {conflict=v;break;}}
         for(size_t head=0;conflict==NIL && head<queue.size();++head) {U v=queue[head];++a.visits;
             for(U j=original.off[v];j<original.off[v+1];++j) {++a.arcs;U u=original.to[j];
@@ -631,12 +640,13 @@ if(mode==4) {
         }
         return false;
     }
-    Answer solve(std::vector<Pin>& restrictions,std::vector<U>& seeds,
+    Answer solve(std::vector<Pin>& restrictions,SearchScratch& search,
                  const std::vector<uint8_t>* known_base_proof=nullptr) const {
         Answer answer;
         // Give every exact mode the same sparse request preparation, including
         // the cheap raw control. All pins were validated before this function.
         std::sort(restrictions.begin(),restrictions.end(),[](Pin a,Pin b){return a.vertex<b.vertex;});
+        auto& seeds=search.seeds;
         seeds.clear();seeds.reserve(std::min<W>(restrictions.size(),n));
         for(size_t i=0;i<restrictions.size();) {
             U v=restrictions[i].vertex;W domain=masks[v];
@@ -657,17 +667,24 @@ if(mode==4) {
             answer.labels=base_labels;  // No restriction changed an original domain.
             return answer;
         }
-        return solve_roots(seeds);
+        return solve_roots(search);
     }
     // Roots belong to this request only. The caller has already intersected
     // every restriction and ruled out empty domains and a fixed contradiction.
-    Answer solve_roots(const std::vector<U>& seeds) const {
+    Answer solve_roots(SearchScratch& search) const {
         Answer answer;
+        const auto& seeds=search.seeds;
         if(direct_seed_conflict(seeds,answer)) return answer;
-        std::vector<U> parent;
-        std::vector<uint8_t> reached;
-        if(condensed) {
-            reached.assign(nc,0);std::vector<U> queue;queue.reserve(nc);U conflict=NIL;
+        if(!condensed) {
+            if(!raw_closure(search,answer)) return answer;
+            answer.labels=base_labels;
+            for(U literal:search.queue)
+                answer.labels[literal/2]=(literal&1U)?hi[literal/2]:lo[literal/2];
+            return answer;
+        }
+        std::vector<uint8_t> reached(nc,0);
+        {
+            std::vector<U> queue;queue.reserve(nc);U conflict=NIL;
             std::vector<U> route_parent,route_edge,route_seed;
             if(routed) {route_parent.assign(nc,NIL);route_edge.assign(nc,NIL);route_seed.assign(nc,NIL);}
             for(U v:seeds) {U c=comp[v];if(!reached[c]) {
@@ -690,13 +707,13 @@ if(mode==4) {
                     auto left=lift(target,route_parent,route_edge,route_seed,answer);
                     auto right=lift(target^1U,route_parent,route_edge,route_seed,answer);
                     answer.certificate=proof(2,left,right);
-                } else if(raw_closure(seeds,parent,answer)) throw std::logic_error("quotient contradiction did not replay");
+                } else if(raw_closure(search,answer)) throw std::logic_error("quotient contradiction did not replay");
                 return answer;
             }
-        } else if(!raw_closure(seeds,parent,answer)) return answer;
+        }
         answer.labels.resize(n);
-        for(U v=0;v<n;++v) {bool l=condensed?reached[comp[2*v]]:parent[2*v]!=NIL;
-            bool h=condensed?reached[comp[2*v+1]]:parent[2*v+1]!=NIL;
+        for(U v=0;v<n;++v) {bool l=reached[comp[2*v]];
+            bool h=reached[comp[2*v+1]];
             answer.labels[v]=l?lo[v]:(h?hi[v]:base_labels[v]);
         }
         return answer;
@@ -1078,7 +1095,8 @@ BankResult run_rows(Index& solver,Observer& observer,const SolverRows& solver_ro
         std::vector<U> seen(solver.n,0),touched;
         std::vector<W> effective(solver.n),reached(solver.nc,0),high_choices(solver.n);
         std::vector<U> roots,root_offsets(65,0),empty(64,NIL),conflict(64,NIL);
-        std::vector<U> replay_roots,parent;
+        SearchScratch search;
+        auto& replay_roots=search.seeds;
         touched.reserve(std::min<U>(solver.n,64));
         roots.reserve(static_cast<size_t>(std::min<W>(pins,64*W(solver.n))));
         replay_roots.reserve(std::min<U>(solver.n,64));
@@ -1150,8 +1168,8 @@ BankResult run_rows(Index& solver,Observer& observer,const SolverRows& solver_ro
                     replay_roots.assign(roots.begin()+root_offsets[lane],
                                         roots.begin()+root_offsets[lane+1]);
                     if(!solver.direct_seed_conflict(replay_roots,answer)) {
-                        if(solver.routed) answer=solver.solve_roots(replay_roots);
-                        else solver.raw_closure(replay_roots,parent,answer);
+                        if(solver.routed) answer=solver.solve_roots(search);
+                        else solver.raw_closure(search,answer);
                     }
                     if(answer.sat)
                         throw std::logic_error("bit-lane contradiction did not replay");
@@ -1176,13 +1194,13 @@ BankResult run_rows(Index& solver,Observer& observer,const SolverRows& solver_ro
         // The observer independently checks every emitted copy below.
         std::vector<uint8_t> base_proof;
         std::vector<Pin> restrictions;
-        std::vector<U> seeds;
+        SearchScratch search;
         for(U row=0;row<count;++row) {
             U begin=solver_rows.row_begin(row),end=solver_rows.row_end(row);
             restrictions.resize(end-begin);
             for(U i=begin;i<end;++i)
                 restrictions[i-begin]={solver_rows.pin_vertex(i),solver_rows.pin_allowed(i)};
-            Answer answer=solver.solve(restrictions,seeds,&base_proof);
+            Answer answer=solver.solve(restrictions,search,&base_proof);
             if(row+1<count && solver.bad!=NIL && base_proof.empty() && answer.certificate.size()>=16
                     && load32(answer.certificate.data(),4)==3)
                 base_proof=answer.certificate;
@@ -1234,7 +1252,7 @@ PyObject* solve(PyObject*,PyObject* args) {
     PyObject *h,*q;
     if(!PyArg_ParseTuple(args,"OO",&h,&q)) return nullptr;
     try {auto* x=handle<Index>(h,SOLVER);auto pins=read_query(q,x->n,x->cap);Answer a;
-        {Released guard;std::vector<U> seeds;a=x->solve(pins,seeds);}
+        {Released guard;SearchScratch search;a=x->solve(pins,search);}
         PyObject* labels=PyBytes_FromStringAndSize(reinterpret_cast<const char*>(a.labels.data()),static_cast<Py_ssize_t>(a.labels.size()));
         if(!labels) return nullptr;
         PyObject* cert=PyBytes_FromStringAndSize(reinterpret_cast<const char*>(a.certificate.data()),static_cast<Py_ssize_t>(a.certificate.size()));
