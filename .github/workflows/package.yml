@@ -31,6 +31,8 @@ jobs:
           python-version: '3.11'
       - name: Verify the built wheel and sdist on Python 3.11
         run: python scripts/check_current_installation.py --dist dist --check-sdist --out .install-py311
+      - name: Test exact queries and audit proofs from the installed wheel on Python 3.11
+        run: .install-py311/venv/bin/python -I scripts/check_exact_installation.py
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: dist
