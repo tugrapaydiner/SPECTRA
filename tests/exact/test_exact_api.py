@@ -14,6 +14,7 @@ from pathlib import Path
 import shutil
 import struct
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -108,6 +109,32 @@ def test_standard_library_verifier_accepts_sat_and_empty_domain_unsat():
     assert verify_answer(problem, ((0, 0),), 'UNSAT_VERIFIED', b'', proof)
     assert not verify_answer(problem, (), 'UNSAT_VERIFIED', b'', proof)
     assert not verify_answer(problem, (), 'SAT_VERIFIED', b'\x00\x00', b'')
+
+
+def test_single_answer_replay_enforces_the_query_limit():
+    problem = tiny_problem()
+    labels = bytes((0, 1))
+    assert verify_answer(problem, repeat((0, 1), 1_000_000), 'SAT_VERIFIED', labels, b'')
+    assert not verify_answer(problem, repeat((0, 1), 1_000_001), 'SAT_VERIFIED', labels, b'')
+
+
+def test_single_answer_replay_stops_at_the_first_excess_mask():
+    def masks():
+        yield from (3, 3, 3)
+        raise AssertionError('read beyond the first excess domain')
+
+    problem = SimpleNamespace(n=2, palette=2, masks=masks(), edges=())
+    assert not verify_answer(problem, (), 'SAT_VERIFIED', bytes((0, 1)), b'')
+
+
+def test_single_answer_replay_checks_edges_after_finding_the_proof_edge():
+    proof = struct.pack('<4s6I', b'SBP1', 2, 2, 1, 0, 3, 2)
+    pins = ((0, 1), (1, 1))
+    problem = SimpleNamespace(n=2, palette=2, masks=(3, 3), edges=((1, 0),))
+    assert verify_answer(problem, pins, 'UNSAT_VERIFIED', b'', proof)
+    for edges in ((), ((1, 0), (1, 1)), repeat((1, 0), 2_000_001)):
+        problem.edges = edges
+        assert not verify_answer(problem, pins, 'UNSAT_VERIFIED', b'', proof)
 
 
 def test_bank_and_proof_decoders_agree_on_path_lengths():
