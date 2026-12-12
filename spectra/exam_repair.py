@@ -70,35 +70,8 @@ class ExamRepairModel:
     ) -> "ExamRepairModel":
         periods = cls._bounded_snapshot(period_ids, 64, "period identifier")
         exams = cls._bounded_snapshot(exam_ids, 100_000, "exam identifier")
-        student_rows: list[tuple[int, ...]] = []
-        try:
-            for row in students:
-                if len(student_rows) >= len(exams):
-                    raise ValueError("exam, student and candidate row counts differ")
-                if isinstance(row, (str, bytes)):
-                    raise ValueError("student rows must be integer iterables, not strings")
-                student_rows.append(tuple(row))
-        except TypeError as error:
-            raise ValueError("student rows must be iterable") from error
-        candidate_rows: list[tuple[str, ...]] = []
-        try:
-            iterator = iter(candidate_periods)
-        except TypeError as error:
-            raise ValueError("candidate rows must be iterable") from error
-        for row in iterator:
-            if len(candidate_rows) >= len(exams):
-                raise ValueError("exam, student and candidate row counts differ")
-            if isinstance(row, (str, bytes)):
-                raise ValueError("candidate rows must be period iterables, not strings")
-            try:
-                candidate_rows.append(tuple(row))
-            except TypeError as error:
-                raise ValueError("candidate rows must be iterable") from error
         if not 1 <= len(periods) <= 64:
             raise ValueError("period count must be in [1, 64]")
-        if len(student_rows) != len(exams) or len(candidate_rows) != len(exams):
-            raise ValueError("exam, student and candidate row counts differ")
-        candidates = tuple(candidate_rows)
         cls._check_identifiers(periods, "period")
         cls._check_identifiers(exams, "exam")
         if len(set(periods)) != len(periods):
@@ -106,30 +79,48 @@ class ExamRepairModel:
         if len(set(exams)) != len(exams):
             raise ValueError("exam identifiers must be unique")
 
-        period_at = {name: index for index, name in enumerate(periods)}
-        masks: list[int] = []
-        for row in candidates:
-            if not 1 <= len(row) <= 2 or any(type(value) is not str for value in row):
-                raise ValueError("each exam needs one or two exact period identifiers")
-            if len(set(row)) != len(row):
-                raise ValueError("candidate periods must be unique within an exam")
-            try:
-                indices = tuple(period_at[value] for value in row)
-            except KeyError as error:
-                raise ValueError("candidate names an unknown period") from error
-            masks.append(sum(1 << index for index in indices))
-
         normalized_students: list[tuple[int, ...]] = []
-        enrollment_total = 0
+        remaining = MAX_ENROLLMENTS
+        try:
+            for row in students:
+                if len(normalized_students) >= len(exams):
+                    raise ValueError("exam, student and candidate row counts differ")
+                normalized = cls._student_row(row, remaining)
+                remaining -= len(normalized)
+                normalized_students.append(normalized)
+        except TypeError as error:
+            raise ValueError("student rows must be iterable") from error
+        if len(normalized_students) != len(exams):
+            raise ValueError("exam, student and candidate row counts differ")
+
+        period_bits = {name: 1 << index for index, name in enumerate(periods)}
+        masks: list[int] = []
+        try:
+            for row in candidate_periods:
+                if len(masks) >= len(exams):
+                    raise ValueError("exam, student and candidate row counts differ")
+                if isinstance(row, (str, bytes)):
+                    raise ValueError("candidate rows must be period iterables, not strings")
+                mask = 0
+                for index, value in enumerate(row):
+                    if index >= 2 or type(value) is not str:
+                        raise ValueError("each exam needs one or two exact period identifiers")
+                    bit = period_bits.get(value)
+                    if bit is None:
+                        raise ValueError("candidate names an unknown period")
+                    if mask & bit:
+                        raise ValueError("candidate periods must be unique within an exam")
+                    mask |= bit
+                if not mask:
+                    raise ValueError("each exam needs one or two exact period identifiers")
+                masks.append(mask)
+        except TypeError as error:
+            raise ValueError("candidate rows must be iterable") from error
+        if len(masks) != len(exams):
+            raise ValueError("exam, student and candidate row counts differ")
+
         roster: dict[int, list[int]] = {}
-        for vertex, row in enumerate(student_rows):
-            if any(type(value) is not int or not 0 <= value < 1 << 63 for value in row):
-                raise ValueError("student identifiers must be bounded nonnegative integers")
-            normalized = tuple(sorted(set(row)))
-            enrollment_total += len(normalized)
-            if enrollment_total > MAX_ENROLLMENTS:
-                raise ValueError("enrollment count exceeds adapter bound")
-            normalized_students.append(normalized)
+        for vertex, normalized in enumerate(normalized_students):
             for student in normalized:
                 roster.setdefault(student, []).append(vertex)
 
@@ -155,11 +146,14 @@ class ExamRepairModel:
         for item in exclusions:
             if isinstance(item, (str, bytes)):
                 raise ValueError("exclusion must contain two exact exam identifiers")
-            row = tuple(item)
-            if len(row) != 2 or any(type(value) is not str for value in row):
+            try:
+                first, second = item
+            except (TypeError, ValueError) as error:
+                raise ValueError("exclusion must contain two exact exam identifiers") from error
+            if type(first) is not str or type(second) is not str:
                 raise ValueError("exclusion must contain two exact exam identifiers")
             try:
-                left, right = exam_at[row[0]], exam_at[row[1]]
+                left, right = exam_at[first], exam_at[second]
             except KeyError as error:
                 raise ValueError("exclusion names an unknown exam") from error
             if left == right:
@@ -178,6 +172,19 @@ class ExamRepairModel:
             students=tuple(normalized_students),
             conflict_reasons=tuple(reasons[edge] for edge in problem.edges),
         )
+
+    @staticmethod
+    def _student_row(row: Iterable[int], remaining: int) -> tuple[int, ...]:
+        if isinstance(row, (str, bytes)):
+            raise ValueError("student rows must be integer iterables, not strings")
+        distinct: set[int] = set()
+        for student in row:
+            if type(student) is not int or not 0 <= student < 1 << 63:
+                raise ValueError("student identifiers must be bounded nonnegative integers")
+            distinct.add(student)
+            if len(distinct) > remaining:
+                raise ValueError("enrollment count exceeds adapter bound")
+        return tuple(sorted(distinct))
 
     @staticmethod
     def _bounded_snapshot(values: Iterable[str], limit: int, name: str) -> tuple[str, ...]:

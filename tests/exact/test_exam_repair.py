@@ -46,6 +46,35 @@ def test_adapter_builds_deterministic_conflicts_and_named_metadata():
     }
 
 
+def test_model_stops_at_the_first_extra_candidate_or_exclusion_field():
+    def oversized():
+        yield from ("A", "B", "C")
+        raise AssertionError("read beyond the third field")
+
+    with pytest.raises(ValueError, match="one or two"):
+        ExamRepairModel.create(("A", "B", "C"), ("X",), ((),), (oversized(),))
+    with pytest.raises(ValueError, match="two exact exam"):
+        ExamRepairModel.create(
+            ("P",), ("A", "B"), ((), ()), (("P",), ("P",)), exclusions=(oversized(),)
+        )
+
+
+def test_enrollment_limit_counts_distinct_students_per_exam(monkeypatch):
+    monkeypatch.setattr("spectra.exam_repair.MAX_ENROLLMENTS", 2)
+
+    def overflow():
+        yield from (1, 1, 2)
+        raise AssertionError("read beyond the first excess enrollment")
+
+    args = (("P",), ("A", "B"))
+    candidates = (("P",), ("P",))
+    model = ExamRepairModel.create(*args, ((1, 1), (1, 1)), candidates)
+    assert model.students == ((1,), (1,))
+    assert model.problem.edges == ((0, 1),)
+    with pytest.raises(ValueError, match="enrollment count"):
+        ExamRepairModel.create(*args, ((1,), overflow()), candidates)
+
+
 def test_event_intersects_closures_pins_and_allowed_periods():
     model = path_model()
     query = model.freeze_event(
