@@ -11,6 +11,21 @@ DEFAULT_MAX_BYTES = 16 * 1024 * 1024
 _READ_CHUNK_BYTES = 64 * 1024
 
 
+def matches_json(value: Any, expected: Any) -> bool:
+    """Compare decoded JSON without treating true, 1 and 1.0 as equal."""
+    if type(value) is not type(expected):
+        return False
+    if isinstance(expected, dict):
+        return value.keys() == expected.keys() and all(
+            matches_json(value[key], item) for key, item in expected.items()
+        )
+    if isinstance(expected, list):
+        return len(value) == len(expected) and all(
+            matches_json(a, b) for a, b in zip(value, expected)
+        )
+    return value == expected
+
+
 def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     result: dict[str, Any] = {}
     for key, value in pairs:

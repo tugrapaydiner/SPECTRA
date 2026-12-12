@@ -96,6 +96,32 @@ def test_exact_audit_checks_nullable_soabi(tmp_path, selftest_bundle, soabi, err
         assert result["native_module_loaded"] is False
 
 
+@pytest.mark.parametrize(("file", "fields", "replacement"), [
+    ("native/build.json", ("native_abi",), 3.0),
+    ("selftest.json", ("exact_api_version",), True),
+    ("selftest.json", ("checks", "independent_python_replay"), 1),
+    ("selftest.json", ("checks", "proof_kinds", 0), True),
+    ("selftest.json", ("cases", 0, "proof_kinds", 3), True),
+    ("selftest.json", ("cases", 2, "sat"), False),
+])
+def test_exact_audit_rejects_equal_values_of_the_wrong_type(
+        tmp_path, selftest_bundle, file, fields, replacement):
+    root = tmp_path / "selftest"
+    shutil.copytree(selftest_bundle, root)
+    path = root / file
+    data = json.loads(path.read_text(encoding="utf-8"))
+    parent = data
+    for field in fields[:-1]:
+        parent = parent[field]
+    parent[fields[-1]] = replacement
+    path.write_text(json.dumps(data), encoding="utf-8")
+    _refresh_manifest(root)
+
+    audited = _run("exact", "audit", root)
+    assert audited.returncode == 2, audited.stderr
+    assert "differ" in audited.stderr
+
+
 def test_audit_refuses_an_already_loaded_native_module(tmp_path, monkeypatch):
     monkeypatch.setitem(sys.modules, "_spectra_exact_binary", object())
     with pytest.raises(RuntimeError, match="fresh process"):

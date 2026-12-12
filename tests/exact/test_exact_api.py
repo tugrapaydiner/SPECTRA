@@ -156,7 +156,12 @@ def exact_runtime(exact_build):
     return ExactRuntime(exact_build)
 
 
-def test_receipt_bound_build_rejects_tampering(tmp_path, exact_build):
+@pytest.mark.parametrize(('field', 'replacement', 'error'), [
+    ('source_sha256', '0' * 64, 'source hash'),
+    ('exact_api_version', True, 'exact_api_version'),
+    ('native_abi', 3.0, 'native_abi'),
+])
+def test_receipt_bound_build_rejects_tampering(tmp_path, exact_build, field, replacement, error):
     build = tmp_path / 'build'
     build.mkdir()
     library = build / exact_build.name
@@ -164,9 +169,9 @@ def test_receipt_bound_build_rejects_tampering(tmp_path, exact_build):
     shutil.copy2(exact_build.with_name('build.json'), build / 'build.json')
     record_path = library.with_name('build.json')
     record = json.loads(record_path.read_text())
-    record['source_sha256'] = '0' * 64
+    record[field] = replacement
     record_path.write_text(json.dumps(record))
-    with pytest.raises(ValueError, match='source hash'):
+    with pytest.raises(ValueError, match=error):
         ExactRuntime(library)
 
 

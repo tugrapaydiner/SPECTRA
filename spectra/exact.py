@@ -29,7 +29,7 @@ from ._exact_wire import (
     pack_frozen_query_bank, unpack_query_bank,
 )
 from .exact_proof import decode_proof, verify_answer
-from ._json import load_file
+from ._json import load_file, matches_json
 from ._native_build import native_load_guard, publish_build, snapshot_source
 
 SOURCE = Path(__file__).with_name('_native') / 'exact_binary.cpp'
@@ -355,7 +355,7 @@ def _read_build_receipt(library: Path) -> dict:
         'soabi': sysconfig.get_config_var('SOABI'),
     }
     for key, value in required.items():
-        if record.get(key) != value:
+        if key not in record or not matches_json(record[key], value):
             raise ValueError(f'exact runtime build receipt {key} differs')
     if record.get('source_sha256') != hashlib.sha256(SOURCE.read_bytes()).hexdigest():
         raise ValueError('exact runtime source hash differs from this installed API')

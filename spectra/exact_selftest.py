@@ -17,7 +17,7 @@ import platform
 import sys
 
 from . import __version__
-from ._json import load_file, read_bounded
+from ._json import load_file, matches_json, read_bounded
 from .evidence import (
     FORMAT as EVIDENCE_FORMAT,
     capture,
@@ -395,18 +395,18 @@ def verify_exact_selftest(
         "spectra_version", "python", "python_executable", "platform", "machine", "module"
     ):
         _require(type(report[field]) is str and bool(report[field]), f"{field} is missing")
-    _require(report["exact_api_version"] == EXACT_API_VERSION, "exact API version differs")
-    _require(report["native_abi"] == EXACT_NATIVE_ABI, "native ABI differs")
+    _require(matches_json(report["exact_api_version"], EXACT_API_VERSION), "exact API version differs")
+    _require(matches_json(report["native_abi"], EXACT_NATIVE_ABI), "native ABI differs")
     _require(report["evidence_manifest"] == "SHA256.json", "manifest name differs")
     _require(report["evidence_format"] == EVIDENCE_FORMAT, "manifest format differs")
     _require(
-        report["checks"] == {
+        matches_json(report["checks"], {
             "receipt_bound_native_load": True,
             "native_original_input_observer": True,
             "independent_python_replay": True,
             "tampered_output_rejected": True,
             "proof_kinds": [1, 2, 3],
-        },
+        }),
         "self-test checks differ",
     )
 
@@ -461,8 +461,8 @@ def verify_exact_selftest(
         type(receipt["elapsed_ns"]) is int and receipt["elapsed_ns"] >= 0,
         "receipt elapsed time differs",
     )
-    _require(receipt["exact_api_version"] == EXACT_API_VERSION, "receipt API differs")
-    _require(receipt["native_abi"] == EXACT_NATIVE_ABI, "receipt ABI differs")
+    _require(matches_json(receipt["exact_api_version"], EXACT_API_VERSION), "receipt API differs")
+    _require(matches_json(receipt["native_abi"], EXACT_NATIVE_ABI), "receipt ABI differs")
     _require(receipt["python_implementation"] == "CPython", "receipt Python implementation differs")
     _require(report["python"] == receipt["python_version"], "reported Python version differs")
     _require(
@@ -517,9 +517,9 @@ def verify_exact_selftest(
         expected_artifacts.update((row["packet"], row["output"]))
         packet = _read_bounded(packet_path, max_bytes)
         output = _read_bounded(output_path, max_bytes)
-        _require(len(packet) == row["packet_bytes"], f"{name}: packet size differs")
+        _require(matches_json(row["packet_bytes"], len(packet)), f"{name}: packet size differs")
         _require(_sha256(packet) == row["packet_sha256"], f"{name}: packet hash differs")
-        _require(len(output) == row["output_bytes"], f"{name}: output size differs")
+        _require(matches_json(row["output_bytes"], len(output)), f"{name}: output size differs")
         _require(_sha256(output) == row["output_sha256"], f"{name}: output hash differs")
         _require(
             packet == pack_session_packet(expected_problem, expected_queries),
@@ -542,12 +542,12 @@ def verify_exact_selftest(
         )
         _require(codes == expected_codes, f"{name}: decisions differ")
         _require(kinds == expected_kinds, f"{name}: proof kinds differ")
-        _require(row["proof_kinds"] == list(kinds), f"{name}: reported proof kinds differ")
-        _require(row["vertices"] == problem.n, f"{name}: vertex count differs")
-        _require(row["edges"] == len(problem.edges), f"{name}: edge count differs")
-        _require(row["queries"] == len(queries), f"{name}: query count differs")
-        _require(row["sat"] == codes.count(1), f"{name}: SAT count differs")
-        _require(row["unsat"] == codes.count(0), f"{name}: UNSAT count differs")
+        _require(matches_json(row["proof_kinds"], list(kinds)), f"{name}: reported proof kinds differ")
+        _require(matches_json(row["vertices"], problem.n), f"{name}: vertex count differs")
+        _require(matches_json(row["edges"], len(problem.edges)), f"{name}: edge count differs")
+        _require(matches_json(row["queries"], len(queries)), f"{name}: query count differs")
+        _require(matches_json(row["sat"], codes.count(1)), f"{name}: SAT count differs")
+        _require(matches_json(row["unsat"], codes.count(0)), f"{name}: UNSAT count differs")
         _require(row["selected_mode"] == expected_mode, f"{name}: mode differs")
         _require(row["auto_policy"] == "structural-v11", f"{name}: policy differs")
         _require(
