@@ -1,4 +1,4 @@
-"""Strict SBQ1 query-bank codec for :mod:`spectra.exact`."""
+"""SBQ1 query-bank codec and shared SBC1 restriction columns."""
 from __future__ import annotations
 
 from itertools import pairwise
@@ -75,20 +75,36 @@ def unpack_query_bank(payload: bytes, n: int) -> tuple[tuple[tuple[int, int], ..
         raise ValueError('query bank header or length differs')
     if count > 1_000_000 or pins > 1_000_000:
         raise ValueError('query bank count exceeds supported bound')
-    offset_at = QUERY_BANK_HEADER.size
+    return _unpack_query_rows(payload, n, count, pins, QUERY_BANK_HEADER.size, session=False)
+
+
+def _unpack_query_rows(payload: bytes, n: int, count: int, pins: int, offset_at: int,
+                       *, session: bool) -> tuple[tuple[tuple[int, int], ...], ...]:
+    """Read the shared offset, vertex and mask columns after checking the packet size."""
     vertex_at = offset_at + 4 * (count + 1)
     mask_at = vertex_at + 4 * pins
+    offset_error = 'session packet offsets differ' if session else 'query bank offsets differ'
+    if not pins:
+        # Every offset must be zero, including those between empty queries.
+        if payload.count(0, offset_at) != vertex_at - offset_at:
+            raise ValueError(offset_error)
+        return ((),) * count
+
     offsets = struct.unpack_from(f'<{count + 1}I', payload, offset_at)
     if offsets[0] != 0 or offsets[-1] != pins or any(a > b for a, b in pairwise(offsets)):
-        raise ValueError('query bank offsets differ')
+        raise ValueError(offset_error)
+    view = memoryview(payload)
+    vertices = struct.iter_unpack('<I', view[vertex_at:mask_at])
+    masks = struct.iter_unpack('<Q', view[mask_at:])
     rows = []
     for begin, end in pairwise(offsets):
         row = []
-        for index in range(begin, end):
-            vertex = struct.unpack_from('<I', payload, vertex_at + 4 * index)[0]
-            allowed = struct.unpack_from('<Q', payload, mask_at + 8 * index)[0]
+        for _ in range(begin, end):
+            vertex = next(vertices)[0]
             if vertex >= n:
+                if session:
+                    raise ValueError('query must contain in-range vertex/uint64-mask pairs')
                 raise ValueError('query bank vertex outside graph')
-            row.append((vertex, allowed))
+            row.append((vertex, next(masks)[0]))
         rows.append(tuple(row))
     return tuple(rows)

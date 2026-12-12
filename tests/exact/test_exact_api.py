@@ -76,6 +76,30 @@ def test_query_bank_round_trip_and_strict_types():
         ExactProblem.create(True, 2, (), ())
 
 
+def test_both_packets_check_empty_offsets_and_the_last_pin():
+    problem = tiny_problem()
+    high = 1 << 63
+    for rows in (((), (), ()), ((), ((1, high), (1, high | 1)), ())):
+        session = pack_session_packet(problem, rows)
+        bank = pack_query_bank(problem, rows)
+        assert unpack_session_packet(session) == (problem, rows)
+        assert unpack_query_bank(bank, problem.n) == rows
+
+        # Both formats end with the same offsets, vertices and uint64 masks.
+        tail = bank[struct.calcsize('<4sIII'):]
+        assert session.endswith(tail)
+        damaged = bytearray(tail)
+        if rows[1]:
+            vertices_at = 4 * (len(rows) + 1)
+            struct.pack_into('<I', damaged, vertices_at + 4, problem.n)
+        else:
+            struct.pack_into('<I', damaged, 4, 1)
+        with pytest.raises(ValueError):
+            unpack_session_packet(session[:-len(tail)] + damaged)
+        with pytest.raises(ValueError):
+            unpack_query_bank(bank[:-len(tail)] + damaged, problem.n)
+
+
 def test_standard_library_verifier_accepts_sat_and_empty_domain_unsat():
     problem = tiny_problem()
     assert verify_answer(problem, (), 'SAT_VERIFIED', b'\x00\x01', b'')

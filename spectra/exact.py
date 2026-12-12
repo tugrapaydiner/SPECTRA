@@ -24,7 +24,7 @@ from typing import Iterable, Iterator, Sequence
 
 from .exact_problem import ExactProblem
 from ._exact_wire import (
-    _checked_query_rows,
+    _checked_query_rows, _unpack_query_rows,
     pack_frozen_query_bank, unpack_query_bank,
 )
 from .exact_proof import _proof_header, decode_proof, verify_answer
@@ -305,7 +305,7 @@ def pack_validated_session_packet(problem: ExactProblem,
 
 def unpack_session_packet(payload: bytes) -> tuple[ExactProblem,
                                                     tuple[tuple[tuple[int, int], ...], ...]]:
-    """Strict, slow Python reference decoder for tests and artifact inspection."""
+    """Decode a canonical SBC1 session without loading the native runtime."""
     if type(payload) is not bytes or len(payload) < SESSION_PACKET_HEADER.size + 4:
         raise ValueError('invalid session packet')
     magic, n, palette_value, edge_count, count, pins, reserved0, reserved1 = \
@@ -318,26 +318,15 @@ def unpack_session_packet(payload: bytes) -> tuple[ExactProblem,
     masks_at = SESSION_PACKET_HEADER.size
     edges_at = masks_at + 8 * n
     offsets_at = edges_at + 8 * edge_count
-    vertices_at = offsets_at + 4 * (count + 1)
-    allowed_at = vertices_at + 4 * pins
     masks = struct.unpack_from(f'<{n}Q', payload, masks_at)
-    edges = tuple(struct.unpack_from('<II', payload, edges_at + 8 * i)
-                  for i in range(edge_count))
+    edges = tuple(struct.iter_unpack('<II', memoryview(payload)[edges_at:offsets_at]))
     # Canonical edge order is part of SBC1, not an opportunity to repair bytes.
     if any(not 0 <= u < v < n for u, v in edges) or any(
             left >= right for left, right in pairwise(edges)):
         raise ValueError('session packet edges must be sorted unique pairs')
     problem = ExactProblem.create(n, palette_value, edges, masks)
-    offsets = struct.unpack_from(f'<{count + 1}I', payload, offsets_at)
-    if offsets[0] != 0 or offsets[-1] != pins or any(a > b for a, b in pairwise(offsets)):
-        raise ValueError('session packet offsets differ')
-    rows = []
-    for begin, end in pairwise(offsets):
-        row = tuple((struct.unpack_from('<I', payload, vertices_at + 4 * i)[0],
-                     struct.unpack_from('<Q', payload, allowed_at + 8 * i)[0])
-                    for i in range(begin, end))
-        rows.append(problem.freeze_query(row))
-    return problem, tuple(rows)
+    rows = _unpack_query_rows(payload, n, count, pins, offsets_at, session=True)
+    return problem, rows
 
 
 def _read_build_receipt(library: Path) -> dict:
