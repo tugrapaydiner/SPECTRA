@@ -7,6 +7,7 @@ checked against the original graph, domains, and current restrictions.
 from __future__ import annotations
 
 from array import array
+from bisect import bisect_left
 from dataclasses import dataclass
 import hashlib
 import importlib.util
@@ -578,20 +579,13 @@ def _certified_rows(payload: bytes, n: int, count: int) -> Iterator[tuple[int, b
 
 
 class _CertifiedBankReplay:
-    """Preprocess one checked problem, then replay every SCQ2 row.
-
-    ``verify_answer`` remains the independent scalar reference.  A bank verifier
-    must not rebuild the same edge set and literal-colour table once per row; on
-    large repeated-query banks that made evidence replay orders of magnitude
-    slower than the solver it was checking.
-    """
+    """Reuse graph checks across the bank while checking each query's restrictions."""
 
     def __init__(self, problem: ExactProblem):
-        self.problem = problem
         self.n = problem.n
         self.masks = problem.masks
         self.edges = problem.edges
-        self.edge_set = frozenset(problem.edges)
+        self.edge_set: frozenset[tuple[int, int]] | None = None
         self._graph_witness: bytes | None = None
         self.choices = tuple(
             (mask.bit_length() - 1,) if mask.bit_count() == 1 else
@@ -613,15 +607,21 @@ class _CertifiedBankReplay:
     def _path_ok(self, path: tuple[int, ...]) -> bool:
         if len(set(path)) != len(path):
             return False
-        for before, after in zip(path, path[1:]):
+        for before, after in pairwise(path):
             u, v = before // 2, after // 2
             if u == v:
                 if before != 2 * u + 1 or after != 2 * u or len(self.choices[u]) != 1:
                     return False
-            elif ((min(u, v), max(u, v)) not in self.edge_set
-                  or self._color(before) is None
-                  or self._color(after ^ 1) is None
-                  or self._color(before) != self._color(after ^ 1)):
+                continue
+            edge = (u, v) if u < v else (v, u)
+            if self.edge_set is None:
+                index = bisect_left(self.edges, edge)
+                if index == len(self.edges) or self.edges[index] != edge:
+                    return False
+            elif edge not in self.edge_set:
+                return False
+            color = self._color(before)
+            if color is None or color != self._color(after ^ 1):
                 return False
         return True
 
@@ -653,6 +653,11 @@ class _CertifiedBankReplay:
             vertex = left[0]
             return (vertex < self.n and
                     domains.get(vertex, self.masks[vertex]) == 0)
+        if self.edge_set is None:
+            # Search sorted edges until a proof could cost as many comparisons as a full scan.
+            steps = len(left) + len(right) - 2
+            if steps * len(self.edges).bit_length() > len(self.edges):
+                self.edge_set = frozenset(self.edges)
         if not self._path_ok(left) or not self._path_ok(right):
             return False
         if kind == 3:

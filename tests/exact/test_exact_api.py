@@ -403,6 +403,22 @@ def test_direct_forced_conflict_uses_short_original_edge_proof(
     assert verify_session_output(packet, result.output)
 
 
+def test_short_proofs_need_original_edges_before_and_after_a_long_proof(exact_runtime):
+    chain = tuple((v, v + 1) for v in range(2, 34))
+    edges = ((0, 1), *chain, (35, 36))
+    problem = ExactProblem.create(37, 2, edges, (3,) * 37)
+    queries = (((1, 1), (0, 1)), ((2, 1), (34, 2)), ((35, 1), (36, 1)))
+
+    for rows in (queries, queries[::-1]):
+        packet = pack_session_packet(problem, rows)
+        result = exact_runtime.solve_session_packet(packet, mode='raw')
+        assert result.unsat_count == 3
+        assert verify_session_output(packet, result.output)
+        for remaining in (edges[1:], edges[:-1]):
+            altered = ExactProblem.create(37, 2, remaining, problem.masks)
+            assert not verify_certified_output(altered, rows, result.output)
+
+
 def test_runtime_close_is_idempotent_and_fail_closed(exact_runtime):
     session = exact_runtime.prepare(tiny_problem())
     session.close()
