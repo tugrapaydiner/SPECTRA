@@ -24,7 +24,7 @@ from typing import Iterable, Iterator, Sequence
 
 from .exact_problem import ExactProblem
 from ._exact_wire import (
-    _BANK_LIMIT, _pack_query_bank, _query_columns, _unpack_query_rows,
+    _BANK_LIMIT, _QueryRows, _pack_query_bank, _query_columns,
     pack_frozen_query_bank, unpack_query_bank,
 )
 from .exact_proof import _proof_header, decode_proof, verify_answer
@@ -229,6 +229,11 @@ def pack_validated_session_packet(problem: ExactProblem,
 def unpack_session_packet(payload: bytes) -> tuple[ExactProblem,
                                                     tuple[tuple[tuple[int, int], ...], ...]]:
     """Decode a canonical SBC1 session without loading the native runtime."""
+    problem, rows = _read_session_packet(payload)
+    return problem, rows.unpack()
+
+
+def _read_session_packet(payload: bytes) -> tuple[ExactProblem, _QueryRows]:
     if type(payload) is not bytes or len(payload) < SESSION_PACKET_HEADER.size + 4:
         raise ValueError('invalid session packet')
     magic, n, palette_value, edge_count, count, pins, reserved0, reserved1 = \
@@ -236,7 +241,7 @@ def unpack_session_packet(payload: bytes) -> tuple[ExactProblem,
     expected = (SESSION_PACKET_HEADER.size + 8 * n + 8 * edge_count +
                 4 * (count + 1) + 12 * pins)
     if (magic != SESSION_PACKET_MAGIC or reserved0 or reserved1 or expected != len(payload)
-            or n > 100_000 or edge_count > 2_000_000 or count > 1_000_000 or pins > 1_000_000):
+            or n > 100_000 or edge_count > 2_000_000 or count > _BANK_LIMIT or pins > _BANK_LIMIT):
         raise ValueError('session packet header or geometry differs')
     masks_at = SESSION_PACKET_HEADER.size
     edges_at = masks_at + 8 * n
@@ -248,7 +253,7 @@ def unpack_session_packet(payload: bytes) -> tuple[ExactProblem,
             left >= right for left, right in pairwise(edges)):
         raise ValueError('session packet edges must be sorted unique pairs')
     problem = ExactProblem.create(n, palette_value, edges, masks)
-    rows = _unpack_query_rows(payload, n, count, pins, offsets_at, session=True)
+    rows = _QueryRows(payload, n, count, pins, offsets_at, session=True)
     return problem, rows
 
 
@@ -509,7 +514,7 @@ class _CertifiedBankReplay:
         if uniform:
             self.choices *= self.n
 
-    def _effective_domains(self, query: tuple[tuple[int, int], ...]) -> dict[int, int]:
+    def _effective_domains(self, query: Iterable[tuple[int, int]]) -> dict[int, int]:
         domains: dict[int, int] = {}
         for vertex, allowed in query:
             domains[vertex] = domains.get(vertex, self.masks[vertex]) & allowed
@@ -541,7 +546,7 @@ class _CertifiedBankReplay:
                 return False
         return True
 
-    def verify(self, query: tuple[tuple[int, int], ...], code: int,
+    def verify(self, query: Iterable[tuple[int, int]], code: int,
                labels: bytes, certificate: bytes) -> bool:
         if code == 1:
             if certificate or len(labels) != self.n:
@@ -590,8 +595,8 @@ class _CertifiedBankReplay:
 
 def _session_output_summary(packet: bytes, output: bytes) -> tuple[bool, int, int]:
     """Count every CLI decision, even after the first incorrect answer."""
-    problem, rows = unpack_session_packet(packet)
-    answers = _certified_rows(output, problem.n, len(rows))
+    problem, rows = _read_session_packet(packet)
+    answers = _certified_rows(output, problem.n, rows.count)
     replay = None
     verified = True
     sat = 0
@@ -600,7 +605,7 @@ def _session_output_summary(packet: bytes, output: bytes) -> tuple[bool, int, in
         if replay is None:
             replay = _CertifiedBankReplay(problem)
         verified = verified and replay.verify(query, code, labels, proof)
-    return verified, len(rows), sat
+    return verified, rows.count, sat
 
 
 def _verify_admitted_output(problem: ExactProblem, rows: Iterable[Iterable[Sequence[int]]],
@@ -647,10 +652,10 @@ def verify_certified_output(problem: ExactProblem,
 def verify_session_output(packet: bytes, output: bytes) -> bool:
     """Replay an SBC1 -> SCQ2 result without loading native code."""
     try:
-        problem, rows = unpack_session_packet(packet)
+        problem, rows = _read_session_packet(packet)
     except (ValueError, TypeError, struct.error):
         return False
-    return _verify_admitted_output(problem, rows, output, packet_count=len(rows))
+    return _verify_admitted_output(problem, rows, output, packet_count=rows.count)
 
 
 __all__ = [

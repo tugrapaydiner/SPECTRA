@@ -534,6 +534,14 @@ def test_cli_counts_all_decisions_after_a_wrong_answer(tmp_path, capsys):
     assert not result.out
     assert 'unconsumed' in result.err
 
+    damaged = bytearray(packet.read_bytes())
+    struct.pack_into('<I', damaged, -12, 2)  # The only pin follows the wrong answer.
+    packet.write_bytes(damaged)
+    assert cli_main(args) == 2
+    result = capsys.readouterr()
+    assert not result.out
+    assert 'in-range vertex' in result.err
+
 
 def test_cli_exact_verify_enforces_file_limit(tmp_path, capsys):
     packet = tmp_path / 'request.sbc1'

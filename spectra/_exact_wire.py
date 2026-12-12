@@ -2,10 +2,10 @@
 from __future__ import annotations
 
 from array import array
-from itertools import pairwise
+from itertools import pairwise, repeat
 import struct
 import sys
-from typing import Iterable, Sequence
+from typing import Iterable, Iterator, Sequence
 
 QUERY_BANK_HEADER = struct.Struct('<4sIII')
 QUERY_BANK_MAGIC = b'SBQ1'
@@ -93,36 +93,56 @@ def unpack_query_bank(payload: bytes, n: int) -> tuple[tuple[tuple[int, int], ..
         raise ValueError('query bank header or length differs')
     if count > _BANK_LIMIT or pins > _BANK_LIMIT:
         raise ValueError('query bank count exceeds supported bound')
-    return _unpack_query_rows(payload, n, count, pins, QUERY_BANK_HEADER.size, session=False)
+    return _QueryRows(payload, n, count, pins, QUERY_BANK_HEADER.size, session=False).unpack()
 
 
-def _unpack_query_rows(payload: bytes, n: int, count: int, pins: int, offset_at: int,
-                       *, session: bool) -> tuple[tuple[tuple[int, int], ...], ...]:
-    """Read the shared offset, vertex and mask columns after checking the packet size."""
-    vertex_at = offset_at + 4 * (count + 1)
-    mask_at = vertex_at + 4 * pins
-    offset_error = 'session packet offsets differ' if session else 'query bank offsets differ'
-    if not pins:
-        # Every offset must be zero, including those between empty queries.
-        if payload.count(0, offset_at) != vertex_at - offset_at:
+def _column(data: memoryview, code: str) -> memoryview:
+    if sys.byteorder == 'little':
+        return data.cast(code)
+    values = array(code)
+    values.frombytes(data)
+    values.byteswap()
+    return memoryview(values)
+
+
+class _QueryRows:
+    """Validate both wire formats up front and read pins from the original bytes."""
+
+    def __init__(self, payload: bytes, n: int, count: int, pins: int, offset_at: int,
+                 *, session: bool) -> None:
+        self.count = count
+        vertex_at = offset_at + 4 * (count + 1)
+        mask_at = vertex_at + 4 * pins
+        offset_error = 'session packet offsets differ' if session else 'query bank offsets differ'
+        if not pins:
+            if payload.count(0, offset_at) != vertex_at - offset_at:
+                raise ValueError(offset_error)
+            self.offsets: Sequence[int] = ()
+            return
+
+        view = memoryview(payload)
+        offsets = _column(view[offset_at:vertex_at], 'I')
+        if offsets[0] != 0 or offsets[-1] != pins or any(a > b for a, b in pairwise(offsets)):
             raise ValueError(offset_error)
-        return ((),) * count
+        vertices = _column(view[vertex_at:mask_at], 'I')
+        if max(vertices) >= n:
+            raise ValueError(_PIN_ERROR if session else 'query bank vertex outside graph')
+        self.offsets = offsets
+        self.vertices = vertices
+        self.masks = _column(view[mask_at:], 'Q')
 
-    offsets = struct.unpack_from(f'<{count + 1}I', payload, offset_at)
-    if offsets[0] != 0 or offsets[-1] != pins or any(a > b for a, b in pairwise(offsets)):
-        raise ValueError(offset_error)
-    view = memoryview(payload)
-    vertices = struct.iter_unpack('<I', view[vertex_at:mask_at])
-    masks = struct.iter_unpack('<Q', view[mask_at:])
-    rows = []
-    for begin, end in pairwise(offsets):
-        row = []
-        for _ in range(begin, end):
-            vertex = next(vertices)[0]
-            if vertex >= n:
-                if session:
-                    raise ValueError('query must contain in-range vertex/uint64-mask pairs')
-                raise ValueError('query bank vertex outside graph')
-            row.append((vertex, next(masks)[0]))
-        rows.append(tuple(row))
-    return tuple(rows)
+    def __iter__(self) -> Iterator[Iterable[tuple[int, int]]]:
+        return self._rows() if self.offsets else repeat((), self.count)
+
+    def _rows(self) -> Iterator[Iterable[tuple[int, int]]]:
+        vertices, masks = self.vertices, self.masks
+        for begin, end in pairwise(self.offsets):
+            if begin == end:
+                yield ()
+            elif end == begin + 1:
+                yield ((vertices[begin], masks[begin]),)
+            else:
+                yield zip(vertices[begin:end], masks[begin:end])
+
+    def unpack(self) -> tuple[tuple[tuple[int, int], ...], ...]:
+        return tuple(map(tuple, self)) if self.offsets else ((),) * self.count
