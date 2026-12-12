@@ -107,7 +107,7 @@ struct CSR {
     }
     W bytes() const {return 4*W(off.capacity()+to.capacity());}
 };
-std::vector<U> components(const CSR& g,const CSR& r) {
+std::vector<U> implication_components(const CSR& g) {
     U n=static_cast<U>(g.off.size()-1);
     std::vector<uint8_t> seen(n,0);
     std::vector<U> order; order.reserve(n);
@@ -125,8 +125,11 @@ std::vector<U> components(const CSR& g,const CSR& r) {
     for(auto it=order.rbegin();it!=order.rend();++it) if(comp[*it]==NIL) {
         comp[*it]=id;todo.push_back(*it);
         while(!todo.empty()) {U v=todo.back();todo.pop_back();
-            for(U j=r.off[v];j<r.off[v+1];++j) if(comp[r.to[j]]==NIL) {
-                comp[r.to[j]]=id;todo.push_back(r.to[j]);
+            // Every a -> b has the contrapositive !b -> !a, including unit arcs.
+            U row=v^1U;
+            for(U j=g.off[row];j<g.off[row+1];++j) {
+                U u=g.to[j]^1U;
+                if(comp[u]==NIL) {comp[u]=id;todo.push_back(u);}
             }
         }
         ++id;
@@ -361,32 +364,38 @@ struct Index {
         // Input owns sorted unique (u,v), u<v edges. In that edge stream each
         // vertex sees its neighbours in increasing order, and a source/target
         // literal contributes at most one arc per neighbour. Singleton unit
-        // arcs have otherwise empty source/target rows. Stable CSR scattering
-        // therefore produces exactly the same two ordered adjacencies as a
-        // global arc sort, with no duplicates.
-        full_arcs=arcs.size();original=CSR(2*n,arcs);CSR reverse(2*n,arcs,true);
+        // arcs have otherwise empty source/target rows. Complementing a
+        // literal preserves its vertex, so both traversals stay sorted.
+        full_arcs=arcs.size();original=CSR(2*n,arcs);
         if(!p.edges.empty()) {
             max_proof_bytes=32;  // A 16-byte header and two paths of at most two literals each.
-            for(U v=0;v<2*n;++v) {
-                if(original.off[v]!=original.off[v+1] && reverse.off[v]!=reverse.off[v+1]) {
+            // A literal has incoming arcs exactly when its complement has outgoing arcs.
+            for(U v=0;v<2*n;v+=2) {
+                if(original.off[v]!=original.off[v+1] && original.off[v+1]!=original.off[v+2]) {
                     max_proof_bytes=20+16*W(n);  // A literal can be internal to a longer path.
                     break;
                 }
             }
         }
 #if defined(SPECTRA_EXACT_VALIDATE_LINEAR_CSR)
-        // Diagnostic builds only: compare actual native arrays, not a model of
-        // them, with the previous sorted construction on every admitted graph.
+        // Check the forward rows and implicit predecessors against explicit sorted graphs.
         auto reference_arcs=arcs;
         std::sort(reference_arcs.begin(),reference_arcs.end());
         reference_arcs.erase(std::unique(reference_arcs.begin(),reference_arcs.end()),reference_arcs.end());
         CSR reference_forward(2*n,reference_arcs),reference_reverse(2*n,reference_arcs,true);
         if(reference_arcs.size()!=arcs.size() || original.off!=reference_forward.off
-                || original.to!=reference_forward.to || reverse.off!=reference_reverse.off
-                || reverse.to!=reference_reverse.to)
+                || original.to!=reference_forward.to)
             throw std::logic_error("linear implication construction differs from sorted reference");
+        for(U v=0;v<2*n;++v) {
+            U row=v^1U,begin=original.off[row],count=original.off[row+1]-begin;
+            U incoming=reference_reverse.off[v];
+            if(count!=reference_reverse.off[v+1]-incoming)
+                throw std::logic_error("predecessor count differs from sorted reference");
+            for(U j=0;j<count;++j) if((original.to[begin+j]^1U)!=reference_reverse.to[incoming+j])
+                throw std::logic_error("predecessor order differs from sorted reference");
+        }
 #endif
-        comp=components(original,reverse);
+        comp=implication_components(original);
         for(U c:comp) nc=std::max(nc,c+1);
         for(U v=0;v<n;++v) {if(comp[2*v]==comp[2*v+1] && bad==NIL) bad=v;
             base_labels[v]=comp[2*v]<comp[2*v+1]?hi[v]:lo[v];
@@ -448,12 +457,12 @@ if(mode==4) {
             std::vector<U> queue;queue.reserve(2*n);
             for(U direction=0;direction<2;++direction) {
                 std::fill(seen.begin(),seen.end(),0);
-                const CSR& g=direction?reverse:original;
                 for(U root=0;root<2*n;++root) if(!seen[root]) {
                     queue.clear();queue.push_back(root);seen[root]=1;
                     if(routed) (direction?inward:outward)[root]=root;
                     for(size_t head=0;head<queue.size();++head) {U v=queue[head];
-                        for(U j=g.off[v];j<g.off[v+1];++j) {U u=g.to[j];
+                        U row=v^direction;  // Complement both endpoints for the inward tree.
+                        for(U j=original.off[row];j<original.off[row+1];++j) {U u=original.to[j]^direction;
                             if(comp[u]==comp[root] && !seen[u]) {seen[u]=1;queue.push_back(u);
                                 if(sparse) keep.emplace_back(direction?u:v,direction?v:u);
                                 if(routed) (direction?inward:outward)[u]=v;

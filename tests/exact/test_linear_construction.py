@@ -1,4 +1,4 @@
-"""Check sort elision against the previous native array construction.
+"""Check forward and implicit reverse rows against explicit sorted graphs.
 
 The diagnostic build is never used in the timing panel. No external compiler or
 solver is downloaded here; the same configured native builder is used.
@@ -45,8 +45,8 @@ def replay(runtime, problem, rows):
 
 @pytest.mark.parametrize('graph', range(8))
 def test_every_three_vertex_graph_and_original_domain(diagnostic, graph):
-    # 8 * 6**3 original problems; both full native CSR arrays are compared inside
-    # each constructor, before SCC processing. This covers singleton unit rows.
+    # 8 * 6**3 original problems; check the order of both directions before SCC
+    # processing, including singleton unit rows.
     bank = ((0, 1), (0, 2), (1, 2))
     edges = tuple(edge for i, edge in enumerate(bank) if graph >> i & 1)
     for masks in itertools.product((1, 2, 3, 4, 5, 6), repeat=3):
@@ -72,7 +72,7 @@ def test_large_labels_relabelling_and_tile_boundaries(diagnostic, n):
 
 def test_tuple_normalization_precedes_linear_native_construction(diagnostic):
     # Bypass ExactProblem normalization: the native tuple path must still
-    # supply canonical edges to the new constructor before either CSR is built.
+    # supply canonical edges before building the implication graph.
     module = diagnostic._module
     canonical = ((0, 1), (0, 3), (1, 2), (2, 3))
     noisy = ((3, 2), (3, 0), (0, 1), (2, 1), (1, 0), (0, 3))
