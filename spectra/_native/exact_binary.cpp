@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <initializer_list>
 #include <limits>
 #include <memory>
 #include <stdexcept>
@@ -136,11 +137,18 @@ void word(std::vector<uint8_t>& out,U x) {for(U j=0;j<4;++j) out.push_back(stati
 void qword(std::vector<uint8_t>& out,W x) {for(U j=0;j<8;++j) out.push_back(static_cast<uint8_t>(x>>(8*j)));}
 U load32(const uint8_t* data,size_t at) {U x=0;for(U j=0;j<4;++j)x|=U(data[at+j])<<(8*j);return x;}
 W load64(const uint8_t* data,size_t at) {W x=0;for(U j=0;j<8;++j)x|=W(data[at+j])<<(8*j);return x;}
-std::vector<uint8_t> proof(U kind,const std::vector<U>& a,const std::vector<U>& b) {
-    std::vector<uint8_t> out;out.reserve(16+4*(a.size()+b.size()));
-    out.insert(out.end(),{'S','B','P','1'}); word(out,kind);word(out,static_cast<U>(a.size()));word(out,static_cast<U>(b.size()));
-    for(U v:a) word(out,v);
-    for(U v:b) word(out,v);
+// Short proofs use literal lists without allocating temporary path vectors.
+template<class Path=std::initializer_list<U>>
+std::vector<uint8_t> proof(U kind,const Path& a,const Path& b) {
+    std::vector<uint8_t> out(16+4*(a.size()+b.size()));
+    std::memcpy(out.data(),"SBP1",4);
+    size_t at=4;
+    auto put=[&](U value) {
+        for(U j=0;j<4;++j) out[at++]=static_cast<uint8_t>(value>>(8*j));
+    };
+    put(kind);put(static_cast<U>(a.size()));put(static_cast<U>(b.size()));
+    for(U v:a) put(v);
+    for(U v:b) put(v);
     return out;
 }
 std::vector<U> trace(const std::vector<U>& parent,U v) {
