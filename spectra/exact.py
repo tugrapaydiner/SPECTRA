@@ -576,11 +576,15 @@ class _CertifiedBankReplay:
         self.edges = problem.edges
         self.edge_set: frozenset[tuple[int, int]] | None = None
         self._graph_witness: bytes | None = None
+        uniform = self.n > 1 and self.masks.count(self.masks[0]) == self.n
+        domains = self.masks[:1] if uniform else self.masks
         self.choices = tuple(
             (mask.bit_length() - 1,) if mask.bit_count() == 1 else
             ((mask & -mask).bit_length() - 1, mask.bit_length() - 1)
-            for mask in self.masks
+            for mask in domains
         )
+        if uniform:
+            self.choices *= self.n
 
     def _effective_domains(self, query: tuple[tuple[int, int], ...]) -> dict[int, int]:
         domains: dict[int, int] = {}
