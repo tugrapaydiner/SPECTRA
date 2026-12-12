@@ -7,6 +7,7 @@ compiler; the dedicated exact-public workflow requires it.
 from __future__ import annotations
 
 import hashlib
+from itertools import repeat
 import json
 import os
 from pathlib import Path
@@ -133,6 +134,32 @@ def test_bank_replay_revalidates_caller_supplied_inputs():
 
     object.__setattr__(problem, 'masks', (True, 0b11))
     assert not verify_certified_output(problem, ((),), output)
+
+
+def test_original_replay_stops_after_the_first_wrong_answer():
+    problem = tiny_problem()
+    output = struct.pack('<4sIQ', b'SCQ2', 2, 2) + (b'\x01\x00\x01' + bytes(4)) * 2
+
+    def queries():
+        yield ((0, 2),)
+        raise AssertionError('read another query after a failed check')
+
+    class HiddenPin(tuple):
+        def __bool__(self):
+            return False
+
+    assert not verify_certified_output(problem, (HiddenPin(((False, 1),)), ()), output)
+    assert not verify_certified_output(problem, queries(), output)
+    assert not verify_certified_output(problem, iter(((),)), output)
+    assert not verify_certified_output(problem, iter(((), (), ())), output)
+    assert verify_certified_output(problem, iter(((), ())), output)
+
+
+def test_original_replay_rejects_pins_past_the_bank_limit():
+    problem = tiny_problem()
+    output = struct.pack('<4sIQ', b'SCQ2', 2, 2) + (b'\x01\x00\x01' + bytes(4)) * 2
+    rows = (((0, 1),), repeat((1, 2), 1_000_000))
+    assert not verify_certified_output(problem, rows, output)
 
 
 def test_repeated_sat_labels_must_match_every_query_and_problem():

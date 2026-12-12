@@ -23,7 +23,7 @@ from typing import Iterable, Iterator, Sequence
 
 from .exact_problem import ExactProblem
 from ._exact_wire import (
-    _pack_query_bank, _query_columns, _unpack_query_rows,
+    _BANK_LIMIT, _pack_query_bank, _query_columns, _unpack_query_rows,
     pack_frozen_query_bank, unpack_query_bank,
 )
 from .exact_proof import _proof_header, decode_proof, verify_answer
@@ -586,14 +586,26 @@ def _session_output_summary(packet: bytes, output: bytes) -> tuple[bool, int, in
     return verified, len(rows), sat
 
 
-def _verify_admitted_output(problem: ExactProblem,
-                            rows: tuple[tuple[tuple[int, int], ...], ...],
-                            output: bytes) -> bool:
+def _verify_admitted_output(problem: ExactProblem, rows: Iterable[Iterable[Sequence[int]]],
+                            output: bytes, *, packet_count: int | None = None) -> bool:
     try:
-        answers = _certified_rows(output, problem.n, len(rows))
+        if type(output) is not bytes:
+            return False
+        if packet_count is None:
+            count = CERTIFIED_OUTPUT_HEADER.unpack_from(output)[2]
+            if count > _BANK_LIMIT:
+                return False
+        else:
+            count = packet_count
+        answers = _certified_rows(output, problem.n, count)
         replay = None
+        remaining = _BANK_LIMIT
         # Exhaust the decoder so it also checks for bytes after the final row.
         for (code, labels, proof), query in zip(answers, rows, strict=True):
+            # A custom iterable can be false even when it yields pins.
+            if packet_count is None and (type(query) is not tuple or query):
+                query = problem._freeze_query(query, remaining)
+                remaining -= len(query)
             if replay is None:
                 replay = _CertifiedBankReplay(problem)
             if not replay.verify(query, code, labels, proof):
@@ -606,14 +618,13 @@ def _verify_admitted_output(problem: ExactProblem,
 def verify_certified_output(problem: ExactProblem,
                             queries: Iterable[Iterable[Sequence[int]]],
                             output: bytes) -> bool:
-    """Replay every SCQ2 row from original Python inputs only."""
+    """Check original queries one row at a time against the SCQ2 bank."""
     try:
         checked = ExactProblem.create(problem.n, problem.palette,
                                       problem.edges, problem.masks)
-        rows = tuple(checked.freeze_query(query) for query in queries)
     except (ValueError, TypeError, AttributeError, IndexError, OverflowError, struct.error):
         return False
-    return _verify_admitted_output(checked, rows, output)
+    return _verify_admitted_output(checked, queries, output)
 
 
 def verify_session_output(packet: bytes, output: bytes) -> bool:
@@ -622,7 +633,7 @@ def verify_session_output(packet: bytes, output: bytes) -> bool:
         problem, rows = unpack_session_packet(packet)
     except (ValueError, TypeError, struct.error):
         return False
-    return _verify_admitted_output(problem, rows, output)
+    return _verify_admitted_output(problem, rows, output, packet_count=len(rows))
 
 
 __all__ = [

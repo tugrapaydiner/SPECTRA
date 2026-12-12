@@ -6,6 +6,8 @@ from dataclasses import dataclass, field
 import sys
 from typing import Iterable, Sequence
 
+from ._exact_wire import _BANK_LIMIT
+
 
 @dataclass(frozen=True, slots=True)
 class ExactProblem:
@@ -94,15 +96,23 @@ class ExactProblem:
                      for mask in self.masks)
 
     def freeze_query(self, restrictions: Iterable[Sequence[int]]) -> tuple[tuple[int, int], ...]:
-        copied: list[tuple[int, int]] = []
+        return self._freeze_query(restrictions, _BANK_LIMIT)
+
+    def _freeze_query(self, restrictions: Iterable[Sequence[int]],
+                      remaining: int) -> tuple[tuple[int, int], ...]:
+        copied = []
         for item in restrictions:
-            row = tuple(item)
+            if len(copied) == remaining:
+                raise ValueError('query exceeds one million pins')
+            if type(item) is tuple:
+                row = item
+            else:
+                vertex, mask = item
+                row = (vertex, mask)
             if (len(row) != 2 or type(row[0]) is not int or not 0 <= row[0] < self.n
                     or type(row[1]) is not int or not 0 <= row[1] < 1 << 64):
                 raise ValueError('query must contain in-range vertex/uint64-mask pairs')
-            copied.append((row[0], row[1]))
-        if len(copied) > 1_000_000:
-            raise ValueError('query exceeds one million pins')
+            copied.append(row)
         return tuple(copied)
 
     def check(self, labels: bytes, query: Iterable[Sequence[int]] = ()) -> bool:
