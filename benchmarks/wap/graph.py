@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from hashlib import sha256
+from io import BytesIO
 from itertools import combinations
 from pathlib import Path
 from typing import Iterable, Mapping, Sequence
@@ -60,6 +61,17 @@ class GraphFormatError(ValueError):
     """Raised when an input graph violates the declared graph format."""
 
 
+def parse_graph_bytes(path: Path, raw: bytes) -> Graph:
+    """Parse an authenticated graph snapshot without reopening its source."""
+    if type(raw) is not bytes:
+        raise TypeError("graph snapshot must be bytes")
+    if path.suffix == ".col":
+        return _parse_graph(path, None, pace=False, raw=raw)
+    if path.suffix == ".graph":
+        return _parse_metis_graph(path.resolve(), None, raw)
+    raise GraphFormatError("unsupported original graph format")
+
+
 def parse_dimacs_col(path: str | Path, *, name: str | None = None) -> Graph:
     """Parse a simple undirected DIMACS ``.col`` graph strictly and deterministically."""
     return _parse_graph(path, name, pace=False)
@@ -72,12 +84,15 @@ def parse_pace_gr(path: str | Path, *, name: str | None = None) -> Graph:
 
 def parse_metis_graph(path: str | Path, *, name: str | None = None) -> Graph:
     """Read a simple, undirected METIS graph with unweighted adjacency rows."""
-    source = Path(path).resolve()
+    return _parse_metis_graph(Path(path).resolve(), name, None)
+
+
+def _parse_metis_graph(source: Path, name: str | None, raw: bytes | None) -> Graph:
     digest = sha256()
     adjacency: list[frozenset[int]] = []
     n = m = None
     incidences = 0
-    with source.open("rb") as stream:
+    with (source.open("rb") if raw is None else BytesIO(raw)) as stream:
         for lineno, line in enumerate(stream, 1):
             digest.update(line)
             if line.lstrip().startswith(b"%"):
@@ -122,9 +137,10 @@ def parse_metis_graph(path: str | Path, *, name: str | None = None) -> Graph:
     return Graph(name or source.name, source, n, tuple(edges), tuple(adjacency), digest.hexdigest())
 
 
-def _parse_graph(path: str | Path, name: str | None, *, pace: bool) -> Graph:
+def _parse_graph(path: str | Path, name: str | None, *, pace: bool, raw: bytes | None = None) -> Graph:
     source = Path(path).resolve()
-    raw = source.read_bytes()
+    if raw is None:
+        raw = source.read_bytes()
     text = raw.decode("utf-8", errors="strict")
     declared_n: int | None = None
     declared_m: int | None = None

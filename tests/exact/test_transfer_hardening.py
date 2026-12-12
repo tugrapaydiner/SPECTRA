@@ -183,20 +183,60 @@ def test_graph_transfer_order_is_position_balanced():
         assert all(column.count(arm) == 6 for arm in transfer.ARMS)
 
 
-def test_transfer_rejects_boolean_timings():
-    from benchmarks.exact import graph_transfer as transfer
-
-    source = transfer.SOURCES[0]
-    rows = [
+def transfer_rows(transfer, source):
+    return [
         dict(name=source.name, count=count, orders=transfer.execution_orders(source.name, count),
              batches={arm: 1 for arm in transfer.ARMS},
              samples_ns={arm: [100.0] * 30 for arm in transfer.ARMS})
         for count in transfer.COUNTS
     ]
+
+
+def test_transfer_rejects_boolean_timings():
+    from benchmarks.exact import graph_transfer as transfer
+
+    source = transfer.SOURCES[0]
+    rows = transfer_rows(transfer, source)
     assert not transfer.summarize(rows, [source])["1024"]["cadical"]["passed"]
     rows[-1]["samples_ns"]["spectra"] = [True] * 30
     with pytest.raises(ValueError, match="invalid timing samples"):
         transfer.summarize(rows, [source])
+
+
+@pytest.mark.parametrize("damaged", ["graph", "packet", "output"])
+def test_transfer_rejects_invalid_inputs_before_parsing(tmp_path, damaged):
+    import zipfile
+    from itertools import combinations
+    from benchmarks.exact import graph_transfer as transfer
+    from benchmarks.wap.graph import parse_dimacs_col
+
+    graphs = tmp_path / "graphs"
+    graphs.mkdir()
+    path = graphs / "test.col"
+    edges = list(combinations(range(1, 34), 2))
+    raw = (f"p edge 33 {len(edges)}\n" + "".join(f"e {u} {v}\n" for u, v in edges)).encode()
+    path.write_bytes(raw)
+    blob = hashlib.sha1(f"blob {len(raw)}\0".encode() + raw).hexdigest()
+    source = transfer.GraphSource(path.name, 33, len(edges), len(raw), blob)
+    problem, queries = transfer.make_bank(parse_dimacs_col(path))
+    packet = pack_session_packet(problem, queries[:1])
+    if damaged == "graph":
+        path.write_bytes(b"!" + raw[1:])
+    elif damaged == "packet":
+        packet += b"\0"
+    output = bytes(len(packet)) if damaged == "output" else b""
+    request = hashlib.sha256(packet).hexdigest() + ".sbc"
+    answer = hashlib.sha256(output).hexdigest() + ".scq"
+    rows = transfer_rows(transfer, source)
+    rows[0].update(packet=request, outputs={arm: [answer] for arm in transfer.ARMS})
+    trace = "".join(json.dumps(row) + "\n" for row in rows)
+    (tmp_path / "measurements.jsonl").write_text(trace, encoding="utf-8")
+    with zipfile.ZipFile(tmp_path / "packets.zip", "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr(request, packet)
+        archive.writestr(answer, output)
+    error = "pinned upstream object" if damaged == "graph" else "archive member exceeds"
+    with pytest.raises(ValueError, match=error):
+        transfer.replay(tmp_path, [source])
 
 
 def test_transfer_rejects_invalid_rows_before_replay(tmp_path):

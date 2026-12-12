@@ -4,11 +4,13 @@ from __future__ import annotations
 import argparse
 import gc
 from hashlib import sha1, sha256
+from io import BytesIO
 import json
 import math
 from pathlib import Path
 import platform
 import random
+from shutil import copyfileobj
 import statistics
 import sys
 import time
@@ -19,14 +21,14 @@ import zipfile
 from spectra._json import decode_bytes, read_bounded
 from spectra.exact import (
     EXACT_API_VERSION, EXACT_NATIVE_ABI, ExactProblem, ExactRuntime,
-    build_exact_runtime, decode_certified_output, pack_session_packet,
-    unpack_session_packet, verify_session_output,
+    _certified_rows, build_exact_runtime, pack_session_packet,
+    unpack_session_packet, verify_certified_output,
 )
 from benchmarks.exact.cadical_exact import (
     CADICAL_COMMIT, CadicalExactRuntime, build_cadical_exact_runtime,
 )
 from benchmarks.exact.direct_twosat import Direct2SATRuntime, build_direct_twosat_runtime
-from benchmarks.wap.graph import Graph, parse_dimacs_col, parse_metis_graph, verify_coloring
+from benchmarks.wap.graph import Graph, parse_graph_bytes, verify_coloring
 from benchmarks.wap.workload import deterministic_dsatur
 
 
@@ -162,12 +164,10 @@ def _authenticate(raw, source):
         raise SourceIdentityError(f"{source.name} differs from its pinned upstream object")
 
 
-def _parse_original(path):
-    if path.suffix == ".col":
-        return parse_dimacs_col(path)
-    if path.suffix == ".graph":
-        return parse_metis_graph(path)
-    raise ValueError("unsupported original graph format")
+def _parse_original(path, source):
+    raw = read_bounded(path, max_bytes=source.size)
+    _authenticate(raw, source)
+    return parse_graph_bytes(path, raw)
 
 
 def acquire(source, graph_dir, destination, collection=NETWORKIT):
@@ -185,7 +185,7 @@ def acquire(source, graph_dir, destination, collection=NETWORKIT):
     path = destination / source.name
     with path.open("xb") as stream:
         stream.write(raw)
-    graph = _parse_original(path)
+    graph = _parse_original(path, source)
     if graph.sha256 != sha256(raw).hexdigest():
         raise ValueError(f"{source.name} changed while parsing the authenticated original")
     if (graph.n, graph.m) != (source.vertices, source.edges):
@@ -204,14 +204,18 @@ def execution_orders(name, count):
     return orders
 
 
-def _verify_result(packet, output, n, count):
-    statuses = tuple(row[0] for row in decode_certified_output(output, n, count))
-    if statuses != tuple(int(i % 2 == 0) for i in range(count)) or not verify_session_output(packet, output):
+def _verify_result(problem, queries, output):
+    statuses = tuple(row[0] for row in _certified_rows(output, problem.n, len(queries)))
+    expected = tuple(int(i % 2 == 0) for i in range(len(queries)))
+    if statuses != expected or not verify_certified_output(problem, queries, output):
         raise ValueError("incorrect result or original-input certificate")
 
 
 def measure_cell(name, problem, queries, count, solvers, archive):
     packet = pack_session_packet(problem, queries[:count])
+    checked, rows = unpack_session_packet(packet)
+    if checked != problem or rows != queries[:count]:
+        raise ValueError("packet differs from the original problem or queries")
     members = {arm: set() for arm in ARMS}
 
     def retain(payload, suffix):
@@ -230,7 +234,7 @@ def measure_cell(name, problem, queries, count, solvers, archive):
                                  or result.info.get("portable_unsat_certificate") is not True):
             raise ValueError("CaDiCaL result lacks pinned proof provenance")
         answer = result.output
-        _verify_result(packet, answer, problem.n, count)
+        _verify_result(checked, rows, answer)
         first[arm] = answer
         members[arm].add(retain(answer, ".scq"))
 
@@ -241,7 +245,7 @@ def measure_cell(name, problem, queries, count, solvers, archive):
             output = solvers[arm](packet).output
             elapsed += time.perf_counter_ns() - start
             if output != first[arm]:
-                _verify_result(packet, output, problem.n, count)
+                _verify_result(checked, rows, output)
                 members[arm].add(retain(output, ".scq"))
         return elapsed / batch
 
@@ -399,9 +403,15 @@ def replay(work, sources=SOURCES):
     checked = arm_answers = 0
     wanted = set()
     with zipfile.ZipFile(work / "packets.zip") as archive:
-        def read(member):
-            data = archive.read(member)
-            if sha256(data).hexdigest() != member.split(".")[0]:
+        def read(member, limit):
+            info = archive.getinfo(member)
+            if info.file_size > min(CAP, limit):
+                raise ValueError("archive member exceeds the bank size limit")
+            buffer = BytesIO()
+            with archive.open(info) as stream:
+                copyfileobj(stream, buffer, length=64 << 10)
+            data = buffer.getvalue()
+            if len(data) != info.file_size or sha256(data).hexdigest() != member.split(".")[0]:
                 raise ValueError("archive member digest differs")
             wanted.add(member)
             return data
@@ -410,20 +420,23 @@ def replay(work, sources=SOURCES):
         for row in records:
             source = lookup[row["name"]]
             if source != current:
-                original = _parse_original(work / "graphs" / source.name)
-                expected_problem, expected_queries = make_bank(original)
+                path = work / "graphs" / source.name
+                expected_problem, expected_queries = make_bank(_parse_original(path, source))
                 current = source
-            packet = read(row["packet"])
-            if packet != pack_session_packet(expected_problem, expected_queries[:row["count"]]):
+            expected = pack_session_packet(expected_problem, expected_queries[:row["count"]])
+            packet = read(row["packet"], len(expected))
+            if packet != expected:
                 raise ValueError("saved packet differs from the registered query bank")
             problem, queries = unpack_session_packet(packet)
             if (len(queries) != row["count"] or set(row["outputs"]) != set(ARMS)
                     or any(not members for members in row["outputs"].values())):
                 raise ValueError("saved bank has the wrong geometry")
-            _check_original(work / "graphs" / source.name, source, problem, queries)
+            _check_original(path, source, problem, queries)
             arm_answers += len(ARMS) * len(queries)
+            # SCQ2 header plus one decision, labels, length and bounded SBP1 proof per row.
+            output_limit = 16 + len(queries) * (5 + problem.n + 20 + 16 * problem.n)
             for member in sorted(set().union(*row["outputs"].values())):
-                _verify_result(packet, read(member), problem.n, len(queries))
+                _verify_result(problem, queries, read(member, output_limit))
                 checked += len(queries)
         if set(archive.namelist()) != wanted or len(archive.namelist()) != len(wanted):
             raise ValueError("archive has unexpected or duplicate entries")
