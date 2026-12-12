@@ -1,6 +1,7 @@
 """Strict SBQ1 query-bank codec for :mod:`spectra.exact`."""
 from __future__ import annotations
 
+from itertools import pairwise
 import struct
 from typing import Iterable
 
@@ -77,11 +78,11 @@ def unpack_query_bank(payload: bytes, n: int) -> tuple[tuple[tuple[int, int], ..
     offset_at = QUERY_BANK_HEADER.size
     vertex_at = offset_at + 4 * (count + 1)
     mask_at = vertex_at + 4 * pins
-    offsets = struct.unpack_from('<' + 'I' * (count + 1), payload, offset_at)
-    if offsets[0] != 0 or offsets[-1] != pins or any(a > b for a, b in zip(offsets, offsets[1:])):
+    offsets = struct.unpack_from(f'<{count + 1}I', payload, offset_at)
+    if offsets[0] != 0 or offsets[-1] != pins or any(a > b for a, b in pairwise(offsets)):
         raise ValueError('query bank offsets differ')
     rows = []
-    for begin, end in zip(offsets, offsets[1:]):
+    for begin, end in pairwise(offsets):
         row = []
         for index in range(begin, end):
             vertex = struct.unpack_from('<I', payload, vertex_at + 4 * index)[0]

@@ -10,6 +10,7 @@ from array import array
 from dataclasses import dataclass
 import hashlib
 import importlib.util
+from itertools import pairwise
 import json
 from pathlib import Path
 import platform
@@ -318,19 +319,19 @@ def unpack_session_packet(payload: bytes) -> tuple[ExactProblem,
     offsets_at = edges_at + 8 * edge_count
     vertices_at = offsets_at + 4 * (count + 1)
     allowed_at = vertices_at + 4 * pins
-    masks = struct.unpack_from('<' + 'Q' * n, payload, masks_at) if n else ()
+    masks = struct.unpack_from(f'<{n}Q', payload, masks_at)
     edges = tuple(struct.unpack_from('<II', payload, edges_at + 8 * i)
                   for i in range(edge_count))
     # Canonical edge order is part of SBC1, not an opportunity to repair bytes.
     if any(not 0 <= u < v < n for u, v in edges) or any(
-            left >= right for left, right in zip(edges, edges[1:])):
+            left >= right for left, right in pairwise(edges)):
         raise ValueError('session packet edges must be sorted unique pairs')
     problem = ExactProblem.create(n, palette_value, edges, masks)
-    offsets = struct.unpack_from('<' + 'I' * (count + 1), payload, offsets_at)
-    if offsets[0] != 0 or offsets[-1] != pins or any(a > b for a, b in zip(offsets, offsets[1:])):
+    offsets = struct.unpack_from(f'<{count + 1}I', payload, offsets_at)
+    if offsets[0] != 0 or offsets[-1] != pins or any(a > b for a, b in pairwise(offsets)):
         raise ValueError('session packet offsets differ')
     rows = []
-    for begin, end in zip(offsets, offsets[1:]):
+    for begin, end in pairwise(offsets):
         row = tuple((struct.unpack_from('<I', payload, vertices_at + 4 * i)[0],
                      struct.unpack_from('<Q', payload, allowed_at + 8 * i)[0])
                     for i in range(begin, end))
