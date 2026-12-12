@@ -481,14 +481,29 @@ def _audit_bundle(directory: str | Path, max_bytes: int) -> tuple[dict, dict]:
         "reported Python executable differs",
     )
     _require(report["platform"] == receipt["platform"], "reported platform differs")
-    _require(receipt["library_name"] == library_path.name, "receipt library name differs")
+    library_name = receipt["library_name"]
+    _require(
+        build["library"] == f"native/{library_name}"
+        and library_name == library_path.name
+        and library_name.startswith("_spectra_exact_binary.")
+        and library_name.endswith((".so", ".pyd")),
+        "receipt library name differs",
+    )
     normalized_command = [item.replace("\\", "/") for item in receipt["command"]]
     _require(
         any(item.endswith("/exact_binary.cpp") for item in normalized_command),
         "build command does not identify the exact native source",
     )
+    # Read the builder's output argument even when auditing on a different OS.
+    outputs = []
+    for index, item in enumerate(normalized_command):
+        if item == "-o":
+            _require(index + 1 < len(normalized_command), "missing library output")
+            outputs.append(normalized_command[index + 1])
+        elif item.startswith("/OUT:"):
+            outputs.append(item.removeprefix("/OUT:"))
     _require(
-        any(receipt["library_name"] in item for item in receipt["command"]),
+        len(outputs) == 1 and outputs[0].endswith("/" + library_name),
         "build command does not identify the retained library",
     )
     _require(receipt["sanitizer"] == "none", "self-test build must be unsanitized")

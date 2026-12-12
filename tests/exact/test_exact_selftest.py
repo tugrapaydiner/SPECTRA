@@ -127,6 +127,35 @@ def test_exact_audit_rejects_equal_values_of_the_wrong_type(
     assert "differ" in audited.stderr
 
 
+@pytest.mark.parametrize("defect", ["stale-output", "source-as-library"])
+def test_audit_requires_the_retained_native_build_output(tmp_path, selftest_bundle, defect):
+    root = tmp_path / "bundle"
+    shutil.copytree(selftest_bundle, root)
+    report_path = root / "selftest.json"
+    report = json.loads(report_path.read_bytes())
+    build = report["build"]
+    receipt_path = root / build["receipt"]
+    receipt = json.loads(receipt_path.read_bytes())
+    name = receipt["library_name"]
+    target = "old-" + name
+    if defect == "source-as-library":
+        (root / build["library"]).unlink()
+        build["library"] = build["source"]
+        build["library_sha256"] = receipt["library_sha256"] = build["source_sha256"]
+        target = receipt["library_name"] = Path(build["source"]).name
+        report_path.write_text(json.dumps(report), encoding="utf-8")
+
+    receipt["command"] = [arg.replace(name, target) for arg in receipt["command"]]
+    receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+    artifacts = [p.relative_to(root).as_posix() for p in root.rglob("*")
+                 if p.is_file() and p.name != "SHA256.json"]
+    (root / "SHA256.json").write_text(json.dumps(capture(root, artifacts)), encoding="utf-8")
+
+    audited = _run("exact", "audit", root)
+    assert audited.returncode == 2, audited.stderr
+    assert "library" in audited.stderr
+
+
 @pytest.fixture(scope="module")
 def audit_worker():
     # Earlier API tests can leave the native extension loaded in the pytest process.
