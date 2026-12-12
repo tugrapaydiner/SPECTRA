@@ -9,6 +9,7 @@ on:
         default: networkit
   push:
     paths:
+      - spectra/_native/exact_binary.cpp
       - benchmarks/exact/graph_transfer.py
       - .github/workflows/exact-transfer.yml
   pull_request:

@@ -683,7 +683,12 @@ struct Observer {
     std::vector<std::pair<U,U>> edges,conflicts;
     std::vector<uint8_t> colors;
     explicit Observer(Input p):n(p.n),k(p.k),cap(p.cap),masks(std::move(p.masks)),edges(std::move(p.edges)),colors(2*n,255) {
-        for(U v=0;v<n;++v) {U side=0;for(U c=0;c<k;++c) if((masks[v]>>c)&1) colors[2*v+side++]=static_cast<uint8_t>(c);}
+        for(U v=0;v<n;++v) {
+            W domain=masks[v];
+            colors[2*v]=static_cast<uint8_t>(first(domain));
+            W second=domain&(domain-1);
+            if(second) colors[2*v+1]=static_cast<uint8_t>(first(second));
+        }
         // Independently derive exactly the original equal-colour conflicts. The
         // observer never receives the solver's implication graph or SCC index.
         conflicts.reserve(2*edges.size());
