@@ -7,25 +7,15 @@ from pathlib import Path
 import sys
 
 from . import __version__
-from ._json import load_file
 from .exact import DEFAULT_BYTES, EXACT_API_VERSION, EXACT_NATIVE_ABI
 from .exact_selftest import (
     SCHEMA as SELFTEST_SCHEMA,
+    _audit_bundle,
     _require,
     _validate_max_bytes,
-    verify_exact_selftest,
 )
 
 COMPARE_SCHEMA = "spectra.exact_selftest_compare.v2"
-_JSON_MAX_BYTES = 16 << 20
-
-
-def _load_report(root: Path, max_bytes: int) -> dict:
-    path = root / "selftest.json"
-    value = load_file(path, max_bytes=min(max_bytes, _JSON_MAX_BYTES))
-    if type(value) is not dict:
-        raise ValueError(f"{path} must contain a JSON object")
-    return value
 
 
 def _identity(report: dict) -> dict:
@@ -83,14 +73,18 @@ def compare_exact_selftests(
     _require(len(roots) >= 2, "exact compare needs at least two self-test directories")
     _require(len(set(roots)) == len(roots), "exact compare directories must be distinct")
 
-    audits = []
-    reports = []
+    reference = None
+    library_hashes = set()
     environments = []
-    for supplied_root, root in zip(supplied, roots):
-        audit = verify_exact_selftest(supplied_root, max_bytes=max_bytes)
-        report = _load_report(root, max_bytes)
-        audits.append(audit)
-        reports.append(report)
+    for index, (supplied_root, root) in enumerate(zip(supplied, roots), start=1):
+        audit, report = _audit_bundle(supplied_root, max_bytes)
+        library_hashes.add(audit["library_sha256"])
+        identity = _identity(report)
+        if reference is None:
+            reference = identity
+        else:
+            _require(identity == reference,
+                     f"self-test bundle {index} has a different semantic identity")
         environments.append({
             "root": str(root),
             "platform": report["platform"],
@@ -100,15 +94,9 @@ def compare_exact_selftests(
             "library_sha256": report["build"]["library_sha256"],
         })
 
-    reference = _identity(reports[0])
     _require(reference["selftest_schema"] == SELFTEST_SCHEMA, "self-test schema differs")
     _require(reference["exact_api_version"] == EXACT_API_VERSION, "exact API differs")
     _require(reference["native_abi"] == EXACT_NATIVE_ABI, "native ABI differs")
-    for index, report in enumerate(reports[1:], start=2):
-        _require(
-            _identity(report) == reference,
-            f"self-test bundle {index} has a different semantic identity",
-        )
 
     fingerprint = hashlib.sha256(
         json.dumps(
@@ -155,9 +143,7 @@ def compare_exact_selftests(
         "output_hashes": {
             case["name"]: case["output_sha256"] for case in reference["cases"]
         },
-        "distinct_library_hashes": len({
-            audit["library_sha256"] for audit in audits
-        }),
+        "distinct_library_hashes": len(library_hashes),
         "environments": environments,
         "native_execution": False,
         "native_module_loaded": False,

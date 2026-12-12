@@ -17,11 +17,10 @@ import platform
 import sys
 
 from . import __version__
-from ._json import load_file, matches_json, read_bounded
+from ._json import decode_bytes, matches_json, read_bounded
 from .evidence import (
     FORMAT as EVIDENCE_FORMAT,
     capture,
-    sha256_file,
     verify,
     write_new,
 )
@@ -63,12 +62,18 @@ def _validate_max_bytes(max_bytes: int) -> None:
         raise ValueError("max-bytes must be a positive bounded integer")
 
 
-def _read_bounded(path: Path, max_bytes: int) -> bytes:
-    return read_bounded(path, max_bytes=max_bytes)
+def _read_bounded(path: Path, max_bytes: int, entry: dict | None = None) -> bytes:
+    data = read_bounded(path, max_bytes=max_bytes)
+    if entry is not None:
+        _require(
+            len(data) == entry["bytes"] and _sha256(data) == entry["sha256"],
+            f"frozen artifact changed: {path.name}",
+        )
+    return data
 
 
-def _load_json(path: Path, max_bytes: int) -> dict:
-    value = load_file(path, max_bytes=min(max_bytes, _JSON_MAX_BYTES))
+def _load_json(path: Path, max_bytes: int, entry: dict | None = None) -> dict:
+    value = decode_bytes(_read_bounded(path, min(max_bytes, _JSON_MAX_BYTES), entry))
     if type(value) is not dict:
         raise ValueError(f"{path} must contain a JSON object")
     return value
@@ -349,6 +354,12 @@ def verify_exact_selftest(
     max_bytes: int = DEFAULT_BYTES,
 ) -> dict:
     """Audit a retained self-test without compiling or loading native code."""
+    audit, _ = _audit_bundle(directory, max_bytes)
+    return audit
+
+
+def _audit_bundle(directory: str | Path, max_bytes: int) -> tuple[dict, dict]:
+    """Return the audit and the exact report used for replay."""
     _validate_max_bytes(max_bytes)
     _require_no_native_module()
     supplied_root = Path(directory)
@@ -380,7 +391,7 @@ def verify_exact_selftest(
     _require(actual == set(entries), "self-test directory contains unbound or missing files")
     _require("selftest.json" in entries, "self-test report is not frozen")
 
-    report = _load_json(root / "selftest.json", max_bytes)
+    report = _load_json(root / "selftest.json", max_bytes, entries["selftest.json"])
     expected_report_fields = {
         "schema", "status", "scope", "spectra_version", "exact_api_version",
         "native_abi", "python", "python_executable", "platform", "machine",
@@ -421,7 +432,7 @@ def verify_exact_selftest(
     )
     _require(build["source"] == "native/exact_binary.cpp", "retained source path differs")
     _require(build["receipt"] == "native/build.json", "build receipt path differs")
-    source_path = _artifact(root, entries, build["source"])
+    _artifact(root, entries, build["source"])
     library_path = _artifact(root, entries, build["library"])
     receipt_path = _artifact(root, entries, build["receipt"])
     expected_artifacts = {
@@ -430,7 +441,7 @@ def verify_exact_selftest(
         build["library"],
         build["receipt"],
     }
-    receipt = _load_json(receipt_path, max_bytes)
+    receipt = _load_json(receipt_path, max_bytes, entries[build["receipt"]])
     expected_receipt_fields = {
         "command", "compiler", "elapsed_ns", "exact_api_version", "library_name",
         "library_sha256", "native_abi", "platform", "python_executable",
@@ -483,8 +494,10 @@ def verify_exact_selftest(
     _require(receipt["sanitizer"] == "none", "self-test build must be unsanitized")
     _require(receipt["source_sha256"] == build["source_sha256"], "source hash differs")
     _require(receipt["library_sha256"] == build["library_sha256"], "receipt hash differs")
-    _require(sha256_file(source_path) == build["source_sha256"], "retained source hash differs")
-    _require(sha256_file(library_path) == build["library_sha256"], "native binary hash differs")
+    _require(entries[build["source"]]["sha256"] == build["source_sha256"],
+             "retained source hash differs")
+    _require(entries[build["library"]]["sha256"] == build["library_sha256"],
+             "native binary hash differs")
     compiler_lines = [
         line.strip() for line in receipt["compiler"].splitlines() if line.strip()
     ]
@@ -515,12 +528,14 @@ def verify_exact_selftest(
         packet_path = _artifact(root, entries, row["packet"])
         output_path = _artifact(root, entries, row["output"])
         expected_artifacts.update((row["packet"], row["output"]))
-        packet = _read_bounded(packet_path, max_bytes)
-        output = _read_bounded(output_path, max_bytes)
+        packet = _read_bounded(packet_path, max_bytes, entries[row["packet"]])
+        output = _read_bounded(output_path, max_bytes, entries[row["output"]])
         _require(matches_json(row["packet_bytes"], len(packet)), f"{name}: packet size differs")
-        _require(_sha256(packet) == row["packet_sha256"], f"{name}: packet hash differs")
+        _require(entries[row["packet"]]["sha256"] == row["packet_sha256"],
+                 f"{name}: packet hash differs")
         _require(matches_json(row["output_bytes"], len(output)), f"{name}: output size differs")
-        _require(_sha256(output) == row["output_sha256"], f"{name}: output hash differs")
+        _require(entries[row["output"]]["sha256"] == row["output_sha256"],
+                 f"{name}: output hash differs")
         _require(
             packet == pack_session_packet(expected_problem, expected_queries),
             f"{name}: deterministic request bank differs",
@@ -564,7 +579,7 @@ def verify_exact_selftest(
     _require(sorted(observed_kinds) == [1, 2, 3], "audited proof coverage differs")
     _require(set(entries) == expected_artifacts, "self-test artifact inventory differs")
     _require_no_native_module()
-    return {
+    audit = {
         "schema": AUDIT_SCHEMA,
         "verified": True,
         "selftest_schema": SCHEMA,
@@ -590,3 +605,4 @@ def verify_exact_selftest(
         "native_execution": False,
         "native_module_loaded": False,
     }
+    return audit, report

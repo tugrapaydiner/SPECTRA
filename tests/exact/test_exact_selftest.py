@@ -5,16 +5,21 @@ and does not upgrade project-owned CI into independent scientific replication.
 """
 from __future__ import annotations
 
+from concurrent.futures import ProcessPoolExecutor
 import hashlib
 import json
+from multiprocessing import get_context
 from pathlib import Path
 import shutil
 import subprocess
 import sys
+from unittest.mock import patch
 
 import pytest
 
+from spectra import exact_selftest
 from spectra.evidence import capture, verify
+from spectra.exact_compare import compare_exact_selftests
 from spectra.exact_selftest import AUDIT_SCHEMA, SCHEMA, verify_exact_selftest
 
 
@@ -122,6 +127,65 @@ def test_exact_audit_rejects_equal_values_of_the_wrong_type(
     assert "differ" in audited.stderr
 
 
+@pytest.fixture(scope="module")
+def audit_worker():
+    # Earlier API tests can leave the native extension loaded in the pytest process.
+    with ProcessPoolExecutor(max_workers=1, mp_context=get_context("spawn")) as worker:
+        yield worker
+
+
+def _audit_after_change(root, path, replacement):
+    def replace_after_check(*args, **kwargs):
+        result = verify(*args, **kwargs)
+        path.write_bytes(replacement)
+        return result
+
+    with patch.object(exact_selftest, "verify", replace_after_check):
+        verify_exact_selftest(root)
+
+
+@pytest.mark.parametrize(("file", "key"), [
+    ("selftest.json", "machine"),
+    ("native/build.json", "elapsed_ns"),
+])
+def test_audit_binds_the_metadata_it_decodes(tmp_path, selftest_bundle, audit_worker, file, key):
+    root = tmp_path / "bundle"
+    shutil.copytree(selftest_bundle, root)
+    path = root / file
+    raw = path.read_bytes()
+    value = json.loads(raw)[key]
+    changed = "x" * len(value) if key == "machine" else 0
+    replacement = raw.replace(json.dumps(value).encode(), json.dumps(changed).encode(), 1)
+    assert json.loads(replacement)[key] == changed != value
+    with pytest.raises(RuntimeError, match="frozen artifact changed"):
+        audit_worker.submit(_audit_after_change, root, path, replacement).result()
+
+
+def _compare_during_change(root, original, path, replacement):
+    replay = exact_selftest.verify_session_output
+
+    def change_during_replay(packet, output):
+        path.write_bytes(replacement)
+        return replay(packet, output)
+
+    with patch.object(exact_selftest, "verify_session_output", change_during_replay):
+        return compare_exact_selftests([root, original])
+
+
+def test_compare_uses_the_report_checked_before_replay(tmp_path, selftest_bundle, audit_worker):
+    root = tmp_path / "bundle"
+    shutil.copytree(selftest_bundle, root)
+    path = root / "selftest.json"
+    data = json.loads(path.read_bytes())
+    machine = data["machine"]
+    data["machine"] = "changed during replay"
+    replacement = json.dumps(data).encode()
+    comparison = audit_worker.submit(_compare_during_change, root, selftest_bundle, path, replacement)
+    result = comparison.result()
+    assert path.read_bytes() == replacement
+    assert result["environments"][0]["machine"] == machine
+
+
 def test_audit_refuses_an_already_loaded_native_module(tmp_path, monkeypatch):
     monkeypatch.setitem(sys.modules, "_spectra_exact_binary", object())
     with pytest.raises(RuntimeError, match="fresh process"):
@@ -136,16 +200,15 @@ def test_audit_refuses_an_already_loaded_native_module(tmp_path, monkeypatch):
     b'{"nested":' + b'[' * 10000 + b']' * 10000 + b'}',
 ], ids=["duplicate-key", "nonfinite", "overflowing-float", "deep-nesting"])
 def test_exact_artifact_json_rejects_ambiguous_or_unbounded_values(tmp_path, reader, raw):
-    from spectra.exact_compare import _load_report
-    from spectra.exact_selftest import _load_json
-
-    path = tmp_path / "selftest.json"
-    path.write_bytes(raw)
-    with pytest.raises(ValueError):
-        if reader == "audit":
-            _load_json(path, max_bytes=1 << 20)
-        else:
-            _load_report(tmp_path, max_bytes=1 << 20)
+    root = tmp_path / "bundle"
+    root.mkdir()
+    (root / "selftest.json").write_bytes(raw)
+    manifest = capture(root, ["selftest.json"])
+    (root / "SHA256.json").write_text(json.dumps(manifest), encoding="utf-8")
+    inputs = [root] if reader == "audit" else [root, tmp_path]
+    result = _run("exact", reader, *inputs)
+    assert result.returncode == 2, result.stderr
+    assert "JSON" in result.stderr
 
 
 def test_exact_audit_binary_limit_is_not_an_allocation_request(tmp_path):

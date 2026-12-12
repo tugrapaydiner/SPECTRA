@@ -72,7 +72,11 @@ def load_file(path: Path, *, max_bytes: int = DEFAULT_MAX_BYTES) -> Any:
     """
     if type(max_bytes) is not int or not 1 <= max_bytes <= sys.maxsize - 1:
         raise ValueError("max-json-bytes must be a positive integer no greater than sys.maxsize - 1")
-    raw = read_bounded(path, max_bytes=max_bytes)
+    return decode_bytes(read_bounded(path, max_bytes=max_bytes))
+
+
+def decode_bytes(raw: bytes) -> Any:
+    """Decode one UTF-8 JSON document from an already bounded buffer."""
     try:
         return json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_object,
                           parse_constant=_reject_constant, parse_float=_finite_float)
