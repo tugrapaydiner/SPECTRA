@@ -24,6 +24,7 @@ from spectra.exact import (
     ExactRuntime,
     build_exact_runtime,
     decode_certified_output,
+    decode_proof,
     pack_query_bank,
     pack_session_packet,
     unpack_query_bank,
@@ -82,6 +83,21 @@ def test_standard_library_verifier_accepts_sat_and_empty_domain_unsat():
     assert verify_answer(problem, ((0, 0),), 'UNSAT_VERIFIED', b'', proof)
     assert not verify_answer(problem, (), 'UNSAT_VERIFIED', b'', proof)
     assert not verify_answer(problem, (), 'SAT_VERIFIED', b'\x00\x00', b'')
+
+
+def test_bank_and_proof_decoders_agree_on_path_lengths():
+    header = struct.pack('<4sIQ', b'SCQ2', 2, 1)
+    proof = struct.pack('<4s6I', b'SBP1', 2, 2, 1, 0, 3, 2)
+    row = header + bytes(3) + struct.pack('<I', len(proof))
+    assert decode_certified_output(row + proof, 2, 1) == ((0, bytes(2), proof),)
+    assert decode_proof(proof, 2) == (2, (0, 3), (2,))
+
+    for left, right in ((0, 3), (3, 0), (1, 1), (2, 2)):
+        damaged = struct.pack('<4s6I', b'SBP1', 2, left, right, 0, 3, 2)
+        with pytest.raises(ValueError):
+            decode_certified_output(row + damaged, 2, 1)
+        with pytest.raises(ValueError):
+            decode_proof(damaged, 2)
 
 
 def test_bank_replay_revalidates_caller_supplied_inputs():

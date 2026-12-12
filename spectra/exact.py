@@ -27,7 +27,7 @@ from ._exact_wire import (
     _checked_query_rows,
     pack_frozen_query_bank, unpack_query_bank,
 )
-from .exact_proof import decode_proof, verify_answer
+from .exact_proof import _proof_header, decode_proof, verify_answer
 from ._json import load_file, matches_json
 from ._native_build import native_load_guard, publish_build, snapshot_source
 
@@ -570,7 +570,7 @@ def _certified_rows(payload: bytes, n: int, count: int) -> Iterator[tuple[int, b
         elif code == 0:
             if labels.count(0) != n:
                 raise ValueError('UNSAT padding must be zero')
-            decode_proof(proof, n)
+            _proof_header(proof, n)
         else:
             raise ValueError('unknown certified decision')
         yield code, labels, proof
